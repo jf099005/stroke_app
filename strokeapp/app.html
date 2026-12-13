@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>stroke highlight — live</title>
+<style>
+  :root { --s:min(512px, calc((100vw - 96px) / 3)); --bg:#15161a; --panel:#1f2127; --line:#30333b; --fg:#e6e6ea; --dim:#9a9ca6; --acc:#ffd84a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.4 system-ui, sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 12px; background:var(--panel);
+           border-bottom:1px solid var(--line); }
+  header label { color:var(--dim); }
+  select, input[type=text], button { background:#2a2d35; color:var(--fg); border:1px solid var(--line);
+           border-radius:5px; padding:4px 7px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:#666; } button.on { border-color:var(--acc); color:var(--acc); }
+  button.primary { background:#3a3420; border-color:#776a2c; }
+  #spec { width:420px; } #image { width:220px; }
+  main { display:flex; flex-wrap:wrap; gap:12px; padding:12px; align-items:flex-start; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px; width:calc(var(--s) + 18px); }
+  .panel h3 { margin:0 0 6px; font-size:13px; font-weight:600; display:flex; gap:8px; align-items:center; }
+  .panel h3 .grow { flex:1; }
+  .stage { position:relative; width:var(--s); height:var(--s); background:#000; }
+  .stage img, .stage canvas { position:absolute; left:0; top:0; width:100%; height:100%; }
+  #draw { cursor:crosshair; touch-action:none; }
+  .tools { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px; color:var(--dim); }
+  .tabs { white-space:nowrap; } .tabs button { padding:2px 8px; } button:disabled { opacity:.4; cursor:default; }
+  #prev { cursor:grab; }
+  #stats { font-family:ui-monospace, monospace; color:var(--dim); margin-top:6px; min-height:2.8em; white-space:pre-wrap; }
+  #status { margin-left:auto; color:var(--dim); max-width:520px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #status.err { color:#ff7a7a; }
+  .busy { opacity:.6; }
+  input[type=range] { vertical-align:middle; }
+  #log { font-family:ui-monospace, monospace; color:var(--dim); font-size:11px; max-height:90px; overflow:auto; padding:0 12px 12px; }
+</style>
+</head>
+<body>
+<header>
+  <label>髮型檔</label>
+  <input id="spec" type="text" list="speclist" placeholder="DiffLocks 資料夾 / strands .npz / sample:&lt;id&gt;">
+  <datalist id="speclist"></datalist>
+  <button id="pick" title="從髮型資料夾挑選，或選最近使用的髮型">📂 選擇…</button>
+  <label>照片（無 crop.json 時）</label>
+  <input id="image" type="text" placeholder="/path/to/photo.jpg（選填）">
+  <button id="pickimg" title="從髮型資料夾挑選照片">📂</button>
+  <label>模型</label><select id="run"></select>
+  <button id="load" class="primary">載入</button>
+  <a href="/fusion" style="color:var(--acc)">兩個髮型融合 →</a>
+  <a href="/drag" style="color:var(--acc)">拖曳融合 →</a>
+  <span id="status">—</span>
+</header>
+<main>
+  <section class="panel">
+    <h3>輸入：在頭髮上畫螢光筆 <span class="grow"></span><span id="hairname" style="color:var(--dim);font-weight:400"></span></h3>
+    <div class="stage">
+      <img id="base" alt="">
+      <canvas id="draw" width="512" height="512"></canvas>
+    </div>
+    <div class="tools">
+      繪製視角 <select id="dyaw" title="在其他角度畫筆畫：每個角度的筆畫分別送進模型，髮絲機率取最大（聯集）。Blender = 該樣本的單色渲染（訓練用的影像）；光柵 = 用髮絲光柵化產生的影像（非訓練影像，僅供參考）"><option value="0">正面（照片）</option></select>
+      <span id="dsrc" style="color:var(--dim)"></span>
+      <span id="dcount" style="color:var(--acc)"></span>
+    </div>
+    <div class="tools">
+      <span class="tabs" id="tools"><button data-tool="brush" class="on">筆刷</button><button data-tool="ring" title="用筆刷圈一圈，放開後自動填滿圈內（頭尾靠近時自動接起來）">圈選筆刷</button></span>
+      筆寬 <input id="size" type="range" min="4" max="60" value="18"><span id="sizev">18</span>
+      <button id="eraser">橡皮擦</button>
+      <button id="undo">復原</button>
+      <button id="clear">清除</button>
+      <button id="sim" title="資料集樣本的評估筆畫（固定 seed）">模擬筆畫</button>
+      <button id="precise" title="顯示精確 mask 輪廓">GT mask</button>
+    </div>
+    <div class="tools">
+      挑染色 <input id="color" type="color" value="#ff3399">
+      base 色 <input id="base_on" type="checkbox" title="勾選以覆寫：預設取照片中頭髮的中位色"><input id="basecol" type="color" value="#5a3b28">
+      <label><input id="live" type="checkbox" checked> 邊畫邊算</label>
+      門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h3>結果（照片空間）<span class="grow"></span>
+      <span class="tabs" id="tabs">
+        <button data-t="photo" class="on">重新上色</button><button data-t="labels">正面標籤</button><button data-t="labels_view" title="繪製視角上的預測標籤">視角標籤</button><button data-t="head">2D head</button><button data-t="ref">GT 挑染</button>
+      </span>
+    </h3>
+    <div class="stage"><img id="out" alt=""></div>
+    <div class="tools">
+      上色依據 <select id="mode"><option value="strands">預測髮絲（3D 一致）</option><option value="2d">2D head</option></select>
+      <button id="save">儲存結果</button>
+    </div>
+    <div id="stats"></div>
+  </section>
+
+  <section class="panel">
+    <h3>3D 預覽（拖曳旋轉）<span class="grow"></span>
+      <span class="tabs" id="show"><button data-s="hair" class="on">髮型</button><button data-s="scalp" title="無頭髮的人頭：頭皮依挑染髮絲的比例著色（base 色 → 挑染色）">頭皮</button></span>
+      <label><input id="gt" type="checkbox"> 顯示 GT</label></h3>
+    <div class="stage"><img id="prev" alt="" draggable="false"></div>
+    <div class="tools">
+      yaw <input id="yaw" type="range" min="-180" max="180" step="15" value="0" style="width:140px"><span id="yawv">0°</span>
+      pitch <input id="pitch" type="range" min="-30" max="30" step="15" value="0"><span id="pitchv">0°</span>
+      <button id="front">正面</button>
+    </div>
+  </section>
+</main>
+<div id="log"></div>
+
+<script src="/picker.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const draw = $("draw"), dctx = draw.getContext("2d");
+// one stroke canvas per drawing view (yaw); `mask` / `mctx` = the current view's
+const masks = {};
+function maskOf(y) {
+  if (!masks[y]) { const c = document.createElement("canvas"); c.width = c.height = 512; masks[y] = c; }
+  return masks[y];
+}
+let dyaw = 0, mask = maskOf(0), mctx = mask.getContext("2d"), dview = null;
+let preciseImg = null, showPrecise = false, tab = "photo", last = null, loaded = null;
+let showMode = "hair";
+let drawing = false, erasing = false, lastPt = null, undo = [], tool = "brush", ringPath = null;
+const ring = document.createElement("canvas"); ring.width = ring.height = 512;      // the ring stroke being drawn
+const rctx = ring.getContext("2d");
+let inflight = false, pending = false, vInflight = false, vPending = false;
+
+function status(t, err) { $("status").textContent = t; $("status").className = err ? "err" : ""; }
+async function api(name, body) {
+  const r = await fetch("/api/" + name, body ? {method: "POST", headers: {"Content-Type": "application/json"},
+                         body: JSON.stringify(body)} : {});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+function params() {
+  return {color: $("color").value, base: $("base_on").checked ? $("basecol").value : null, mode: $("mode").value,
+          yaw: +$("yaw").value, pitch: +$("pitch").value, threshold: +$("thr").value, gt: $("gt").checked,
+          show: showMode, draw_yaw: dyaw};
+}
+
+// ---------------------------------------------------------------- drawing
+function redraw() {
+  dctx.clearRect(0, 0, 512, 512);
+  dctx.globalAlpha = 0.5; dctx.drawImage(tint, 0, 0); dctx.globalAlpha = 1;
+  if (showPrecise && preciseImg) { dctx.globalAlpha = 0.35; dctx.drawImage(preciseImg, 0, 0); dctx.globalAlpha = 1; }
+}
+const tint = document.createElement("canvas"); tint.width = tint.height = 512;
+const tctx = tint.getContext("2d");
+function updateTint() {
+  tctx.clearRect(0, 0, 512, 512); tctx.globalCompositeOperation = "source-over";
+  tctx.drawImage(mask, 0, 0); if (ringPath && !erasing) tctx.drawImage(ring, 0, 0);
+  tctx.globalCompositeOperation = "source-in";
+  tctx.fillStyle = "#ffe600"; tctx.fillRect(0, 0, 512, 512); tctx.globalCompositeOperation = "source-over";
+  redraw();
+}
+function pt(e) { const b = draw.getBoundingClientRect(); return [(e.clientX - b.left) * 512 / b.width, (e.clientY - b.top) * 512 / b.height]; }
+function seg(a, b, ctx) {
+  const m = ctx || mctx;                       // ctx = the ring layer: always drawn opaque
+  m.globalCompositeOperation = (erasing && !ctx) ? "destination-out" : "source-over";
+  m.strokeStyle = m.fillStyle = "#fff"; m.lineCap = m.lineJoin = "round"; m.lineWidth = +$("size").value;
+  m.beginPath(); m.moveTo(a[0], a[1]); m.lineTo(b[0] + 0.01, b[1]); m.stroke();
+}
+function fillRing(path) {
+  // close the ring when its end comes back near its start, then fill every pixel the ring encloses
+  // (= not reachable from the image border without crossing the stroke)
+  const N = 512, w = +$("size").value, s = path[0], e = path[path.length - 1];
+  const xs = path.map(p => p[0]), ys = path.map(p => p[1]);
+  const diag = Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  if (path.length > 2 && Math.hypot(e[0] - s[0], e[1] - s[1]) < Math.max(3 * w, 0.35 * diag)) seg(e, s, rctx);
+  const im = rctx.getImageData(0, 0, N, N), d = im.data;
+  const out = new Uint8Array(N * N), st = new Int32Array(N * N); let n = 0;
+  const push = i => { if (!out[i] && d[4 * i + 3] < 128) { out[i] = 1; st[n++] = i; } };
+  for (let k = 0; k < N; k++) { push(k); push((N - 1) * N + k); push(k * N); push(k * N + N - 1); }
+  while (n) {
+    const i = st[--n], x = i % N, y = (i / N) | 0;
+    if (x > 0) push(i - 1); if (x < N - 1) push(i + 1); if (y > 0) push(i - N); if (y < N - 1) push(i + N);
+  }
+  for (let i = 0; i < N * N; i++) if (!out[i]) d[4 * i] = d[4 * i + 1] = d[4 * i + 2] = d[4 * i + 3] = 255;
+  rctx.putImageData(im, 0, 0);
+}
+draw.addEventListener("pointerdown", e => {
+  if (!loaded) return;
+  draw.setPointerCapture(e.pointerId); drawing = true; lastPt = pt(e);
+  pushUndo();
+  if (tool === "ring") { rctx.clearRect(0, 0, 512, 512); ringPath = [lastPt]; seg(lastPt, lastPt, rctx); }
+  else seg(lastPt, lastPt);
+  updateTint();
+});
+draw.addEventListener("pointermove", e => {
+  if (!drawing) return;
+  const p = pt(e);
+  if (ringPath) { seg(lastPt, p, rctx); ringPath.push(p); lastPt = p; updateTint(); return; }   // ring: predict on release
+  seg(lastPt, p); lastPt = p; updateTint();
+  if ($("live").checked) predict();
+});
+const endStroke = () => {
+  if (!drawing) return;
+  drawing = false;
+  if (ringPath) {
+    fillRing(ringPath);
+    mctx.globalCompositeOperation = erasing ? "destination-out" : "source-over";
+    mctx.drawImage(ring, 0, 0); mctx.globalCompositeOperation = "source-over";
+    ringPath = null; rctx.clearRect(0, 0, 512, 512); updateTint();
+  }
+  updateCount(); predict(true);
+};
+draw.addEventListener("pointerup", endStroke); draw.addEventListener("pointercancel", endStroke);
+
+// ---------------------------------------------------------------- predict / view (latest-wins, one in flight)
+async function predict(force) {
+  if (!loaded) return;
+  if (inflight) { pending = true; return; }
+  inflight = true; pending = false;
+  try {
+    const t0 = performance.now();
+    const strokes = {};
+    for (const y of Object.keys(masks)) strokes[y] = masks[y].toDataURL("image/png");
+    const r = await api("predict", {...params(), strokes});
+    last = r; show(); $("prev").src = ($("gt").checked && r.gt_preview) ? r.gt_preview : r.preview;
+    const s = r.stats, f = v => (v == null || isNaN(v)) ? "–" : v.toFixed(3);
+    $("stats").textContent = s.empty ? "（無筆畫）" :
+      `net ${s.ms_net} ms · total ${s.ms} ms · round trip ${Math.round(performance.now() - t0)} ms\n` +
+      `挑染髮絲 ${(100 * s.pred_frac).toFixed(1)} % · 正面挑染像素 ${s.front_hl_px}` +
+      (s.views && (s.views.length > 1 || s.views[0] !== 0) ? ` · 筆畫視角 ${s.views.map(v => (v > 0 ? "+" : "") + v + "°").join(", ")}` : "") +
+      (s.iou_all != null ? `\nvs GT：全部髮絲 IoU ${f(s.iou_all)} · 正面 2D IoU ${f(s.iou2d_front)}` : "");
+    status("ok");
+  } catch (e) { status(e.message, true); }
+  inflight = false;
+  if (pending) predict();
+}
+let gtPrev = null;
+async function view(restyle) {
+  if (!loaded) return;
+  if (vInflight) { vPending = true; return; }
+  vInflight = true; vPending = false;
+  try {
+    const r = await api("view", {...params(), restyle: !!restyle});
+    gtPrev = r.gt_preview || null;
+    $("prev").src = ($("gt").checked && gtPrev) ? gtPrev : r.preview;
+    if (restyle && r.photo) { last = {...last, ...r}; show(); }
+  } catch (e) { status(e.message, true); }
+  vInflight = false;
+  if (vPending) view(restyle);
+}
+function show() {
+  let src;
+  if (tab === "ref") src = dyaw && dview ? dview.ref : (loaded && loaded.ref);
+  else if (tab === "labels_view" && !dyaw) src = last && last.labels;
+  else src = last && last[tab];
+  $("out").src = src || (dyaw && dview ? dview.img : (loaded ? loaded.img : ""));
+}
+function pushUndo() { undo.push([dyaw, mctx.getImageData(0, 0, 512, 512)]); if (undo.length > 40) undo.shift(); }
+function drawnViews() {
+  const out = [];
+  for (const y of Object.keys(masks)) {
+    const d = masks[y].getContext("2d").getImageData(0, 0, 512, 512).data;
+    for (let i = 3; i < d.length; i += 64) if (d[i]) { out.push(+y); break; }
+  }
+  return out;
+}
+function updateCount() {
+  const v = drawnViews().filter(y => y !== dyaw);
+  $("dcount").textContent = v.length ? `其他視角也有筆畫：${v.map(y => (y > 0 ? "+" : "") + y + "°").join(", ")}` : "";
+}
+async function setDrawView(y) {
+  y = +y;
+  status(`載入視角 ${y}° ...`);
+  try {
+    const r = await api("draw_view", {...params(), draw_yaw: y});
+    dyaw = y; dview = r; mask = maskOf(y); mctx = mask.getContext("2d"); preciseImg = null;
+    $("base").src = r.img;
+    $("dsrc").textContent = {photo: "", blender: "Blender 渲染", raster: "光柵化影像（非訓練影像）"}[r.src] || r.src;
+    if (r.labels_view && last) last.labels_view = r.labels_view;
+    updateTint(); updateCount(); show();
+    status(`繪製視角 ${y}°`);
+  } catch (e) { status(e.message, true); }
+}
+$("dyaw").onchange = () => setDrawView($("dyaw").value);
+
+// ---------------------------------------------------------------- controls
+$("tabs").addEventListener("click", e => {
+  if (!e.target.dataset.t) return;
+  tab = e.target.dataset.t;
+  for (const b of $("tabs").children) b.classList.toggle("on", b === e.target);
+  show();
+});
+$("size").oninput = () => $("sizev").textContent = $("size").value;
+$("thr").oninput = () => $("thrv").textContent = (+$("thr").value).toFixed(2);
+$("thr").onchange = () => predict(true);
+$("tools").addEventListener("click", e => {
+  if (!e.target.dataset.tool) return;
+  tool = e.target.dataset.tool;
+  for (const b of $("tools").children) b.classList.toggle("on", b === e.target);
+});
+$("eraser").onclick = () => { erasing = !erasing; $("eraser").classList.toggle("on", erasing); };
+$("undo").onclick = async () => {
+  if (!undo.length) return;
+  const [y, d] = undo.pop();
+  if (y !== dyaw) { $("dyaw").value = y; await setDrawView(y); }
+  mctx.putImageData(d, 0, 0); updateTint(); updateCount(); predict(true);
+};
+$("clear").onclick = () => { pushUndo(); mctx.clearRect(0, 0, 512, 512); updateTint(); updateCount(); predict(true); };
+$("precise").onclick = () => { showPrecise = !showPrecise; $("precise").classList.toggle("on", showPrecise); redraw(); };
+for (const id of ["color", "basecol", "base_on", "mode"]) $(id).onchange = () => view(true);
+$("color").oninput = () => view(true);
+$("gt").onchange = () => view();
+$("show").addEventListener("click", e => {
+  if (!e.target.dataset.s || e.target.disabled) return;
+  showMode = e.target.dataset.s;
+  for (const b of $("show").children) b.classList.toggle("on", b === e.target);
+  view();
+});
+$("yaw").oninput = () => { $("yawv").textContent = $("yaw").value + "°"; view(); };
+$("pitch").oninput = () => { $("pitchv").textContent = $("pitch").value + "°"; view(); };
+$("front").onclick = () => { $("yaw").value = 0; $("pitch").value = 0; $("yaw").oninput(); $("pitchv").textContent = "0°"; };
+let drag = null;
+$("prev").addEventListener("pointerdown", e => { drag = [e.clientX, +$("yaw").value]; $("prev").setPointerCapture(e.pointerId); });
+$("prev").addEventListener("pointermove", e => {
+  if (!drag) return;
+  let y = drag[1] + Math.round((e.clientX - drag[0]) / 30) * 15;
+  y = ((y + 180) % 360 + 360) % 360 - 180;
+  if (y != +$("yaw").value) { $("yaw").value = y; $("yaw").oninput(); }
+});
+$("prev").addEventListener("pointerup", () => drag = null);
+$("run").onchange = async () => {
+  status("loading model " + $("run").value + " ...");
+  try { await api("model", {run: $("run").value}); status("model " + $("run").value); predict(true); }
+  catch (e) { status(e.message, true); }
+};
+$("sim").onclick = async () => {
+  try {
+    const r = await api("sim_stroke", {k: Math.floor(Math.random() * 4), draw_yaw: dyaw});
+    const im = new Image(); im.onload = () => {
+      pushUndo(); mctx.clearRect(0, 0, 512, 512); mctx.drawImage(im, 0, 0);
+      updateTint(); predict(true);
+    }; im.src = r.stroke;
+    const pm = new Image(); pm.onload = () => { preciseImg = recolorMask(pm, "#ff2020"); redraw(); }; pm.src = r.precise;
+  } catch (e) { status(e.message, true); }
+};
+function recolorMask(img, color) {
+  const c = document.createElement("canvas"); c.width = c.height = 512; const x = c.getContext("2d");
+  x.drawImage(img, 0, 0); const d = x.getImageData(0, 0, 512, 512);
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
+  for (let i = 0; i < d.data.length; i += 4) { const on = d.data[i] > 127; d.data[i] = r; d.data[i+1] = g; d.data[i+2] = b; d.data[i+3] = on ? 255 : 0; }
+  x.putImageData(d, 0, 0); return c;
+}
+$("save").onclick = async () => {
+  try { const r = await api("save", params()); status("saved " + r.dir); } catch (e) { status(e.message, true); }
+};
+$("load").onclick = async () => {
+  const spec = $("spec").value.trim(); if (!spec) return;
+  status("loading " + spec + " ...（首次載入約數秒）"); document.body.classList.add("busy");
+  try {
+    const r = await api("load", {spec, image: $("image").value.trim() || null, run: $("run").value});
+    loaded = r; last = null; preciseImg = null; undo = [];
+    for (const y of Object.keys(masks)) delete masks[y];
+    dyaw = 0; dview = null; mask = maskOf(0); mctx = mask.getContext("2d");
+    const ds = $("dyaw"); ds.innerHTML = '<option value="0">正面（照片）</option>';
+    const bl = r.blender_yaws || [], fmt = y => (y > 0 ? "+" : "") + y + "°";
+    for (const y of bl) ds.add(new Option(`${fmt(y)}（Blender）`, y));
+    for (let y = -75; y <= 75; y += 15) if (y && !bl.includes(y)) ds.add(new Option(`${fmt(y)}（光柵）`, y));
+    $("dsrc").textContent = ""; $("dcount").textContent = "";
+    $("base").src = r.img; $("out").src = r.img; mctx.clearRect(0, 0, 512, 512); updateTint();
+    $("hairname").textContent = `${r.name} · ${r.n_strands} strands`;
+    $("sim").disabled = !r.sim; $("precise").disabled = !r.sim;
+    $("gt").disabled = !r.has_gt; $("stats").textContent = "";
+    $("show").children[1].disabled = !r.root_uv;
+    if (!r.root_uv && showMode === "scalp") $("show").children[0].click();
+    status(`loaded ${r.name}（${r.info.image || ""}）`);
+    view();
+    api("list").then(fillSpecList).catch(() => {});
+  } catch (e) { status(e.message, true); }
+  document.body.classList.remove("busy");
+};
+$("spec").addEventListener("keydown", e => { if (e.key === "Enter") $("load").onclick(); });
+$("pick").onclick = async () => {
+  const r = await openPicker({kind: "hair"}); if (!r) return;
+  $("spec").value = r.spec; $("image").value = r.image || ""; $("load").onclick();
+};
+$("pickimg").onclick = async () => { const r = await openPicker({kind: "image"}); if (r) $("image").value = r.spec; };
+function fillSpecList(L) {             // recently used first, then the hair folders and the GT samples
+  const dl = $("speclist"); dl.innerHTML = "";
+  const add = (v, label) => { const o = document.createElement("option"); o.value = v; o.label = label; dl.appendChild(o); };
+  for (const h of L.recent || []) add(h.spec, `[最近] ${h.name}${h.image ? " ＋ 照片" : ""}`);
+  for (const h of L.hairs) add(h.spec, `[${h.group}] ${h.name}`);
+  for (const s of L.samples) add("sample:" + s, "[GT hair] " + s);
+}
+setInterval(async () => { try { $("log").textContent = (await api("log")).log.slice().reverse().join("\n"); } catch (e) {} }, 3000);
+
+(async () => {
+  const L = await api("list");
+  for (const r of L.runs) { const o = document.createElement("option"); o.value = o.textContent = r; $("run").appendChild(o); }
+  $("run").value = L.run;
+  fillSpecList(L);
+  if (L.current) { $("spec").value = L.current; $("load").onclick(); }
+  else if (L.recent && L.recent.length) { $("spec").value = L.recent[0].spec; $("image").value = L.recent[0].image || ""; }
+  else if (L.hairs.length) $("spec").value = L.hairs[0].spec;
+})();
+</script>
+</body>
+</html>

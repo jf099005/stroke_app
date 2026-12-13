@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>stroke highlight — drag fusion</title>
+<style>
+  :root { --s:min(440px, calc((100vw - 120px) / 4)); --bg:#15161a; --panel:#1f2127; --line:#30333b; --fg:#e6e6ea; --dim:#9a9ca6; --acc:#ffd84a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.4 system-ui, sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 12px; background:var(--panel);
+           border-bottom:1px solid var(--line); }
+  header label, .row label { color:var(--dim); }
+  a { color:var(--acc); }
+  select, input[type=text], button { background:#2a2d35; color:var(--fg); border:1px solid var(--line);
+           border-radius:5px; padding:4px 7px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:#666; } button.on { border-color:var(--acc); color:var(--acc); }
+  button.primary { background:#3a3420; border-color:#776a2c; }
+  button:disabled { opacity:.4; cursor:default; }
+  main { display:flex; flex-wrap:wrap; gap:12px; padding:12px; align-items:flex-start; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px; width:calc(var(--s) + 18px); }
+  .panel h3 { margin:0 0 6px; font-size:13px; font-weight:600; display:flex; gap:8px; align-items:center; }
+  .panel h3 .grow { flex:1; }
+  .row { display:flex; gap:6px; align-items:center; margin-bottom:6px; }
+  .row input[type=text] { flex:1; min-width:0; }
+  .stage { position:relative; width:var(--s); height:var(--s); background:#000; }
+  .stage img, .stage canvas { position:absolute; left:0; top:0; width:100%; height:100%; }
+  canvas.draw { cursor:crosshair; touch-action:none; }
+  .tools { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px; color:var(--dim); }
+  .tabs { white-space:nowrap; } .tabs button { padding:2px 8px; }
+  .panel h3 { flex-wrap:wrap; }
+  .stats { font-family:ui-monospace, monospace; color:var(--dim); margin-top:6px; min-height:1.4em; white-space:pre-wrap; }
+  #status { margin-left:auto; color:var(--dim); max-width:560px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #status.err { color:#ff7a7a; }
+  #prev { cursor:grab; }
+  #masks { width:100%; image-rendering:pixelated; display:block; margin-top:6px; }
+  .cap { display:flex; color:var(--dim); font-size:11px; } .cap span { flex:1; text-align:center; }
+  input[type=range] { vertical-align:middle; }
+  #fprog { display:inline-flex; gap:6px; align-items:center; color:var(--dim); font-family:ui-monospace, monospace; font-size:12px; }
+  #fprog[hidden] { display:none; }
+  #fbar { width:160px; height:10px; accent-color:var(--acc); }
+  #fbadge { margin:0 0 6px; padding:5px 8px; border-radius:5px; border:1px solid var(--line); color:var(--dim); font-size:12px; line-height:1.5; }
+  #fbadge b { font-weight:600; }
+  #fbadge.ok { border-color:#3f7a4a; background:#1d2a20; color:#cfe8d2; } #fbadge.ok b { color:#7ddc8c; }
+  #fbadge.stale { border-color:#8a6a1f; background:#2d2617; color:#f0d9a0; } #fbadge.stale b { color:#ffb02e; }
+  #fbadge.run { border-color:#5a5a8a; background:#20202d; color:#d0d0f0; } #fbadge.run b { color:#a0a8ff; }
+  #fbadge.err { border-color:#8a3030; background:#2d1a1a; color:#f0c0c0; } #fbadge.err b { color:#ff7a7a; }
+  #log { font-family:ui-monospace, monospace; color:var(--dim); font-size:11px; max-height:90px; overflow:auto; padding:0 12px 12px; }
+</style>
+<style>
+  #scalpc { cursor:grab; touch-action:none; } #scalpc.dragging { cursor:grabbing; }
+  .hint { color:var(--dim); font-size:12px; margin-top:4px; }
+  .bstage img { position:absolute; left:0; top:0; width:100%; height:100%; }
+</style>
+</head>
+<body>
+<header>
+  <b>拖曳融合</b><a href="/fusion">← 圈選融合</a><a href="/">單一髮型挑染</a>
+  <label>模型</label><select id="run"></select>
+  門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span>
+  <label title="fusion_refine preset；none 以外要按「融合」才跑（每頭 2 萬髮絲約 15 s）">精修</label><select id="preset"></select>
+  <label>精修髮絲上限</label><select id="maxs"><option value="20000">每頭 2 萬</option><option value="40000">每頭 4 萬</option><option value="0">全部（慢）</option></select>
+  <label title="把融合（含精修）後的頭髮投影進 Perm 參數空間（θ 導引髮絲 + β 細節）再解碼（../perm，論文的擬合方式：貼圖擬合 → 只最佳化 θ → θ、β 一起）。髮根不變；捲髮會被撫平。只在按「融合」時跑">Perm</label><select id="perm">
+    <option value="">不投影</option><option value="200/800">投影 200 + 800 步（~1.5 分）</option>
+    <option value="300/2700">投影 300 + 2700 步（~4 分）</option><option value="1000/9000">論文設定 1000 + 9000 步（~12 分）</option></select>
+  <select id="pband" disabled title="Perm 的結果用在哪些髮絲：接縫 N cm = 髮根離 A / B 交界 N / 2 cm 內完全用 Perm，到 N cm 漸變回原髮絲，更遠的不動（保留捲髮、辮子）。只換範圍時沿用上一次投影，不必重算">
+    <option value="1.5">接縫 1.5 cm</option><option value="3" selected>接縫 3 cm</option><option value="6">接縫 6 cm</option><option value="0">全部髮絲</option></select>
+  <label><input id="auto" type="checkbox" checked> 放開後自動融合</label>
+  <button id="fuse" class="primary">融合</button>
+  <span id="fprog" hidden><progress id="fbar" max="1" value="0"></progress><span id="ftxt"></span></span>
+  <span id="status">—</span>
+</header>
+<datalist id="speclist"></datalist>
+<main>
+  <section class="panel" id="panel_a"></section>
+
+  <section class="panel" id="panel_b">
+    <h3>B：底（不用圈選）<span class="grow"></span><span id="bname" style="color:var(--dim);font-weight:400"></span></h3>
+    <div class="row"><input id="bspec" type="text" list="speclist" placeholder="DiffLocks 資料夾 / strands .npz / sample:&lt;id&gt;">
+      <button id="bpick" title="從髮型資料夾挑選，或選最近使用的髮型">📂 選擇…</button><button id="bload" class="primary">載入</button></div>
+    <div class="row"><label>照片（無 crop.json 時）</label><input id="bimage" type="text" placeholder="/path/to/photo.jpg（選填）"><button id="bpickimg">📂</button></div>
+    <div class="stage bstage"><img id="bimg" alt=""></div>
+    <div class="tools">顯示 <span class="tabs" id="bview"><button data-v="img" class="on">原圖</button><button data-v="used" title="被放上來的 A 區域蓋掉（移除）的 B 髮絲">被移除的髮絲</button></span></div>
+    <div class="stats" id="bstats"></div>
+  </section>
+
+  <section class="panel">
+    <h3>頭皮：拖曳 A 的區域<span class="grow"></span>
+      <span class="tabs" id="smode"><button data-m="head" class="on">3D 頭</button><button data-m="uv" title="頭皮貼圖（256 × 256 UV），拖曳最精確">頭皮貼圖</button></span></h3>
+    <div class="stage"><canvas id="scalpc" width="512" height="512"></canvas></div>
+    <div class="tools" id="headtools">
+      yaw <input id="hyaw" type="range" min="-180" max="180" step="15" value="180" style="width:110px"><span id="hyawv">180°</span>
+      pitch <input id="hpitch" type="range" min="-30" max="60" step="15" value="30"><span id="hpitchv">30°</span>
+      <span class="tabs" id="hquick"><button data-y="0">正面</button><button data-y="-90">-90°</button><button data-y="90">+90°</button><button data-y="180">後腦</button></span>
+    </div>
+    <div class="tools">
+      旋轉 <input id="deg" type="range" min="-180" max="180" step="5" value="0" style="width:130px"><span id="degv">0°</span>
+      <button id="reset" title="放回 A 原本的位置">歸位</button>
+      <select id="orient" title="移過來的髮絲方向"><option value="keep">髮絲保持原方向（辮子仍往下垂）</option><option value="scalp">髮絲跟著頭皮轉（隨法向與旋轉）</option></select>
+      A <input id="col_a" type="color" value="#3a6ee8"> B <input id="col_b" type="color" value="#f0a020">
+    </div>
+    <div class="hint">在 A 上圈選後，A 的區域（A 色）出現在頭皮上：拖曳它換位置，滾輪 / 滑桿旋轉。
+      B 只保留放置區域以外的髮絲（B 色 = B 的 mask = 放置位置的補集）。3D 頭模式下拖曳頭皮以外的地方可轉頭。</div>
+    <div class="stats" id="sstats"></div>
+  </section>
+
+  <section class="panel">
+    <h3>融合結果（拖曳旋轉）<span class="grow"></span>
+      <span class="tabs" id="show"><button data-s="hair" class="on">髮型</button><button data-s="pre" id="show_pre" hidden title="Perm 投影前（放置 / 精修的結果）">Perm 前</button><button data-s="scalp" title="B 的頭皮：A 放置區域（A 色）/ B 保留（B 色）">頭皮 mask</button></span>
+      <select id="scalp" title="頭皮 mask" style="display:none"><option value="mask">最終 mask（精修後）</option><option value="mask0">放置區域（精修前）</option></select></h3>
+    <div id="fbadge">尚未融合</div>
+    <div class="stage"><img id="prev" alt="" draggable="false"></div>
+    <div class="tools">
+      yaw <input id="yaw" type="range" min="-180" max="180" step="15" value="0" style="width:140px"><span id="yawv">0°</span>
+      pitch <input id="pitch" type="range" min="-30" max="30" step="15" value="0"><span id="pitchv">0°</span>
+      <button id="front">正面</button>
+    </div>
+    <div class="tools">
+      顏色 <select id="colors"><option value="photo">各自照片的髮色</option><option value="source">標示來源（A / B 色）</option></select>
+      <button id="save">儲存</button>
+    </div>
+    <div class="stats" id="fstats"></div>
+  </section>
+</main>
+<div id="log"></div>
+
+<template id="tpl">
+  <h3><span class="slotname"></span><span class="grow"></span><span class="hairname" style="color:var(--dim);font-weight:400"></span></h3>
+  <div class="row"><input class="spec" type="text" list="speclist" placeholder="DiffLocks 資料夾 / strands .npz / sample:&lt;id&gt;">
+    <button class="pick" title="從髮型資料夾挑選，或選最近使用的髮型">📂 選擇…</button><button class="load primary">載入</button></div>
+  <div class="row"><label>照片（無 crop.json 時）</label><input class="image" type="text" placeholder="/path/to/photo.jpg（選填）"><button class="pickimg" title="從髮型資料夾挑選照片">📂</button></div>
+  <div class="stage"><img class="base" alt=""><canvas class="draw" width="512" height="512"></canvas></div>
+  <div class="tools">
+    <span class="tabs"><button data-tool="ring" class="on" title="用筆刷圈一圈，放開後自動填滿圈內（頭尾靠近時自動接起來）">圈選筆刷</button><button data-tool="lasso" title="細線套索，放開後填滿">套索</button><button data-tool="brush">筆刷</button></span>
+    筆寬 <input class="size" type="range" min="4" max="60" value="18">
+    <button class="eraser">橡皮擦</button><button class="undo">復原</button><button class="clear" title="清除目前視角的筆畫">清除</button>
+  </div>
+  <div class="tools" title="在其他角度圈選：每個角度各有一張筆畫，分別送進模型，髮絲機率取各角度最大值（聯集）。Shift + 拖曳畫布也能轉">
+    視角 <input class="dyaw" type="range" min="-180" max="180" step="15" value="0" style="width:110px"><span class="dyawv">0°</span>
+    <span class="tabs quick"><button data-y="0" class="on">正面</button><button data-y="-90">側 -90°</button><button data-y="90">側 +90°</button><button data-y="180">後腦 180°</button></span>
+  </div>
+  <div class="tools"><span class="dsrc"></span><span class="dcount" style="color:var(--acc)"></span></div>
+  <div class="tools">
+    顯示 <span class="tabs view"><button data-v="labels" class="on">模型選到的髮絲</button><button data-v="used">融合使用</button><button data-v="img">原圖</button></span>
+  </div>
+  <div class="stats"></div>
+</template>
+
+<script>window.onerror = (m, src, l) => { const e = document.getElementById("status"); if (e) { e.textContent = `JS error: ${m} (${(src || "").split("/").pop()}:${l})`; e.className = "err"; } };</script>
+<script src="/picker.js"></script>
+<script src="/slot.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+function status(t, err) { $("status").textContent = t; $("status").className = err ? "err" : ""; }
+async function api(name, body) {
+  const r = await fetch("/api/" + name, body ? {method: "POST", headers: {"Content-Type": "application/json"},
+                         body: JSON.stringify(body)} : {});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+const fmtYaw = y => (y > 0 ? "+" : "") + y + "°";
+const wrapYaw = y => { const w = ((y + 180) % 360 + 360) % 360 - 180; return w === -180 ? 180 : w; };   // (-180, 180]
+const hms = d => d.toLocaleTimeString("zh-TW", {hour12: false});
+let viewRuns = [], fused = false;
+function fillSpecList(L) {             // recently used first, then the hair folders and the GT samples
+  const dl = $("speclist"); dl.innerHTML = "";
+  const add = (v, label) => { const o = document.createElement("option"); o.value = v; o.label = label; dl.appendChild(o); };
+  for (const h of L.recent || []) add(h.spec, `[最近] ${h.name}${h.image ? " ＋ 照片" : ""}`);
+  for (const h of L.hairs) add(h.spec, `[${h.group}] ${h.name}`);
+  for (const s of L.samples) add("sample:" + s, "[GT hair] " + s);
+}
+const imgOf = src => new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = src; });
+function pixels(img, n) {
+  const c = document.createElement("canvas"); c.width = c.height = n; const x = c.getContext("2d");
+  x.drawImage(img, 0, 0, n, n); return x.getImageData(0, 0, n, n).data;
+}
+const hexRgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+
+// ---------------------------------------------------------------- A (circle a region) / B (base, no strokes)
+const A = new Slot("da", "A：提供區域（圈選後拖到 B 的頭皮上）", "#4da3ff", {
+  label: "A", panel: "panel_a", fused: () => fused,
+  loaded() { refreshSource(); }, predicted() { refreshSource().then(() => { run(); }); },
+});
+let Bloaded = null, Bused = null, bview = "img";
+function showB() { $("bimg").src = (bview === "used" && Bused) || (Bloaded && Bloaded.img) || ""; }
+async function loadB() {
+  const spec = $("bspec").value.trim(); if (!spec) return;
+  status(`loading B: ${spec} ...（首次載入約數秒）`);
+  try {
+    const r = await api("fusion_load", {slot: "db", spec, image: $("bimage").value.trim() || null, run: $("run").value});
+    Bloaded = r; Bused = null; showB();
+    $("bname").textContent = `${r.name} · ${r.n_strands} strands`;
+    $("bstats").textContent = r.root_uv ? "" : "⚠ 無 root_uv：不能拖曳融合";
+    api("fusion_list").then(fillSpecList).catch(() => {});
+    status(`loaded B: ${r.name}`);
+    await refreshSource(); run();
+  } catch (e) { status(e.message, true); }
+}
+$("bload").onclick = loadB;
+$("bspec").addEventListener("keydown", e => { if (e.key === "Enter") loadB(); });
+$("bpick").onclick = async () => {
+  const r = await openPicker({kind: "hair", title: "選擇髮型 B（底）"}); if (!r) return;
+  $("bspec").value = r.spec; $("bimage").value = r.image || ""; loadB();
+};
+$("bpickimg").onclick = async () => { const r = await openPicker({kind: "image"}); if (r) $("bimage").value = r.spec; };
+$("bview").addEventListener("click", e => {
+  if (!e.target.dataset.v) return; bview = e.target.dataset.v;
+  for (const b of $("bview").children) b.classList.toggle("on", b === e.target); showB();
+});
+
+// ---------------------------------------------------------------- scalp panel: drag A's region (painted here)
+// texture layers (256 x 256): src = A's region, regB = B's roots, valid = scalp covered by the mesh
+const N = 256, W = 512;
+let src = new Uint8Array(N * N), regB = new Uint8Array(N * N), valid = new Uint8Array(N * N), cen = [127.5, 127.5], srcPx = 0;
+let place = {d: [0, 0], deg: 0};      // A's region moved: u' = cen + R(deg) (u - cen) + d   (texels, (row, col))
+let smode = "head", heads = {}, head = null;   // head: {base: Uint8ClampedArray (W*W*4), tex: Int32Array (texel or -1)}
+const sc = $("scalpc"), sctx = sc.getContext("2d");
+async function refreshSource() {
+  try {
+    const r = await api("drag_source", {});
+    const d = pixels(await imgOf(r.tex), N);
+    for (let i = 0; i < N * N; i++) { src[i] = d[4 * i] > 127; regB[i] = d[4 * i + 1] > 127; valid[i] = d[4 * i + 2] > 127; }
+    cen = r.cen; srcPx = r.src_px; runGen++; paint(); updateBadge();
+  } catch (e) { status(e.message, true); }
+}
+async function headView(yaw, pitch) {
+  const k = yaw + "," + pitch;
+  if (!heads[k]) heads[k] = (async () => {
+    const r = await api("drag_head", {yaw, pitch});
+    const base = pixels(await imgOf(r.img), W), t = pixels(await imgOf(r.tex), W);
+    const tex = new Int32Array(W * W);
+    for (let i = 0; i < W * W; i++) tex[i] = t[4 * i + 3] > 127 ? t[4 * i] * N + t[4 * i + 1] : -1;
+    return {base, tex};
+  })().catch(e => { delete heads[k]; throw e; });
+  return heads[k];
+}
+let uvView = null;
+function uvHead() {           // the flat texture: 2 x 2 px per texel; scalp = light gray, outside = dark
+  if (uvView) return uvView;
+  const base = new Uint8ClampedArray(W * W * 4), tex = new Int32Array(W * W);
+  for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, t = (y >> 1) * N + (x >> 1), v = valid[t] ? 200 : 40;
+    tex[i] = t; base[4 * i] = base[4 * i + 1] = base[4 * i + 2] = v; base[4 * i + 3] = 255;
+  }
+  return uvView = {base, tex, uv: true};
+}
+async function setHead() {
+  if (smode === "uv") { uvView = null; head = uvHead(); paint(); return; }
+  try { head = await headView(+$("hyaw").value, +$("hpitch").value); paint(); } catch (e) { status(e.message, true); }
+}
+function placedAt(t) {        // texel t of the scalp: inside the placed A region?
+  if (!valid[t]) return false;
+  const r = (t / N | 0) - cen[0] - place.d[0], c = t % N - cen[1] - place.d[1];
+  const a = place.deg * Math.PI / 180, co = Math.cos(a), si = Math.sin(a);
+  const ur = Math.round(co * r + si * c + cen[0]), uc = Math.round(-si * r + co * c + cen[1]);
+  return ur >= 0 && ur < N && uc >= 0 && uc < N && src[ur * N + uc] === 1;
+}
+function paint() {
+  if (!head) return;
+  if (smode === "uv" && uvView === null) head = uvHead();
+  const im = sctx.createImageData(W, W), o = im.data, b = head.base;
+  const ca = hexRgb($("col_a").value), cb = hexRgb($("col_b").value);
+  const pl = new Int8Array(N * N).fill(-1);       // per texel cache: 0 / 1 = placed (this paint)
+  for (let i = 0; i < W * W; i++) {
+    const t = head.tex[i], j = 4 * i;
+    o[j] = b[j]; o[j + 1] = b[j + 1]; o[j + 2] = b[j + 2]; o[j + 3] = 255;
+    if (t < 0) continue;
+    if (pl[t] < 0) pl[t] = placedAt(t) ? 1 : 0;
+    const col = pl[t] ? ca : (regB[t] ? cb : null);
+    if (col) {
+      const l = head.uv ? 1 : Math.min(1.2, (b[j] + b[j + 1] + b[j + 2]) / 600 + 0.35), a = pl[t] ? 0.85 : 0.6;
+      for (let k = 0; k < 3; k++) o[j + k] = (1 - a) * b[j + k] + a * col[k] * l;
+    }
+  }
+  sctx.putImageData(im, 0, 0);
+  // A's original position, outlined (uv mode)
+  if (head.uv && (place.d[0] || place.d[1] || place.deg)) {
+    sctx.fillStyle = "rgba(77,163,255,.35)";
+    for (let t = 0; t < N * N; t++) if (src[t]) sctx.fillRect(2 * (t % N), 2 * (t / N | 0), 2, 2);
+  }
+  $("sstats").textContent = srcPx ? `A 區域 ${srcPx} texel · 平移 (${place.d.map(v => v.toFixed(0)).join(", ")}) · 旋轉 ${place.deg}°`
+                                  : "（先在 A 上圈選要移過來的頭髮）";
+}
+function texAt(e) {
+  const b = sc.getBoundingClientRect();
+  const x = Math.floor((e.clientX - b.left) * W / b.width), y = Math.floor((e.clientY - b.top) * W / b.height);
+  if (!head || x < 0 || y < 0 || x >= W || y >= W) return -1;
+  const t = head.tex[y * W + x];
+  return t >= 0 && valid[t] ? t : -1;
+}
+let sdrag = null, srot = null, moved = false;
+sc.addEventListener("pointerdown", e => {
+  const t = texAt(e);
+  sc.setPointerCapture(e.pointerId); moved = false;
+  if (t >= 0) { sdrag = {t0: [t / N | 0, t % N], d0: place.d.slice()}; sc.classList.add("dragging"); }
+  else if (smode === "head") srot = {x: e.clientX, y0: +$("hyaw").value, y: +$("hyaw").value};
+});
+sc.addEventListener("pointermove", e => {
+  if (sdrag) {
+    const t = texAt(e); if (t < 0) return;
+    const d = [sdrag.d0[0] + (t / N | 0) - sdrag.t0[0], sdrag.d0[1] + t % N - sdrag.t0[1]];
+    if (d[0] !== place.d[0] || d[1] !== place.d[1]) { place.d = d; moved = true; paint(); updateBadge(); }
+  } else if (srot) {
+    const y = wrapYaw(srot.y0 + Math.round((e.clientX - srot.x) / 30) * 15);
+    if (y !== srot.y) { srot.y = y; $("hyaw").value = y; $("hyawv").textContent = fmtYaw(y); setHead(); }
+  }
+});
+const sEnd = () => {
+  if (sdrag && moved) { updateBadge(); run(); }
+  sdrag = srot = null; sc.classList.remove("dragging");
+};
+sc.addEventListener("pointerup", sEnd); sc.addEventListener("pointercancel", sEnd);
+let wheelT = null;
+sc.addEventListener("wheel", e => {
+  e.preventDefault();
+  setDeg(place.deg + (e.deltaY > 0 ? 5 : -5));
+  clearTimeout(wheelT); wheelT = setTimeout(() => { run(); }, 300);
+}, {passive: false});
+function setDeg(v) {
+  place.deg = Math.max(-180, Math.min(180, v)); $("deg").value = place.deg; $("degv").textContent = place.deg + "°";
+  paint(); updateBadge();
+}
+$("deg").oninput = () => setDeg(+$("deg").value);
+$("deg").onchange = () => { run(); };
+$("reset").onclick = () => { place.d = [0, 0]; setDeg(0); run(); };
+$("smode").addEventListener("click", e => {
+  if (!e.target.dataset.m) return; smode = e.target.dataset.m;
+  for (const b of $("smode").children) b.classList.toggle("on", b === e.target);
+  $("headtools").style.visibility = smode === "head" ? "" : "hidden"; setHead();
+});
+$("hyaw").oninput = () => { $("hyawv").textContent = fmtYaw(+$("hyaw").value); setHead(); };
+$("hpitch").oninput = () => { $("hpitchv").textContent = $("hpitch").value + "°"; setHead(); };
+for (const b of $("hquick").children) b.onclick = () => { $("hyaw").value = b.dataset.y; $("hyaw").oninput(); };
+for (const id of ["col_a", "col_b"]) $(id).addEventListener("input", () => { paint(); if (fused && ($("colors").value === "source" || showMode === "scalp")) view(); });
+
+// ---------------------------------------------------------------- fusion (one in flight, latest wins)
+let pendingManual = false, showMode = "hair", inflight = false, pendingRun = false, vInflight = false, vPending = false, shown = null, runGen = 0;
+function params() {
+  return {yaw: +$("yaw").value, pitch: +$("pitch").value, colors: $("colors").value, col_a: $("col_a").value,
+          col_b: $("col_b").value, show: showMode, scalp: $("scalp").value};
+}
+const refineArgs = () => { const preset = $("preset").value; return {preset, max_strands: preset === "none" ? 0 : +$("maxs").value, perm: $("perm").value, perm_band: $("perm").value ? $("pband").value : ""}; };
+const placeKey = () => JSON.stringify([place.d, place.deg, $("orient").value, refineArgs(), runGen]);
+const autoOk = () => $("auto").checked && $("preset").value === "none" && !$("perm").value;   // refine presets / Perm are slow: only on the button
+function updateBadge() {
+  const b = $("fbadge");
+  if (!shown) { b.className = ""; b.textContent = inflight ? "融合中 ..." : "尚未融合"; return; }
+  const stale = shown.key !== placeKey();
+  b.className = inflight ? "run" : stale ? "stale" : "ok";
+  b.innerHTML = (inflight ? "<b>⏳ 融合中</b> · " : stale ? "<b>⚠ 位置 / 圈選 / 設定已改</b>" +
+                 (!autoOk() ? "（按「融合」更新）" : "") + " · " : "<b>✓</b> ") +
+    `顯示 ${hms(shown.at)} 的結果（平移 ${shown.d.join(", ")} · 旋轉 ${shown.deg}° · 精修 ${shown.preset}` + (shown.perm ? ` · Perm ${shown.perm}（${shown.band}）` : "") +
+    (shown.sec != null ? ` · ${shown.sec < 60 ? shown.sec.toFixed(1) + " s" : fmtSec(shown.sec)}` : "") + "）";
+}
+async function run(manual) {
+  if (!manual && !autoOk()) return;
+  if (!A.loaded || !Bloaded || !A.hasStroke || !srcPx) { if (manual) status("先載入 A、B，並在 A 上圈選", true); return; }
+  if (inflight) { pendingRun = true; pendingManual = pendingManual || !!manual; return; }
+  inflight = true; pendingRun = false; updateBadge(); $("fuse").disabled = true;
+  const key = placeKey(), d = place.d.slice(), deg = place.deg, orient = $("orient").value, ra = refineArgs(), band = $("pband").selectedOptions[0].textContent;
+  status(ra.preset === "none" && !ra.perm ? "fusing ..." :
+         "fusing" + (ra.preset !== "none" ? ` + 精修 ${ra.preset}` : "") + (ra.perm ? ` + Perm ${ra.perm}` : "") + " ...（數十秒到數分鐘）");
+  const poll = progressPoll();
+  try {
+    const t0 = performance.now();
+    const r = await api("drag_run", {...params(), ...ra, d, deg, orient, draw_yaws: {a: A.dyaw}}).finally(poll.stop);
+    fused = true; shown = {key, d, deg, preset: ra.preset, perm: ra.perm, band, at: new Date(), sec: (performance.now() - t0) / 1000};
+    $("prev").src = r.preview;
+    A.imgs.used = {[A.dyaw]: r.used_a}; A.show(); Bused = r.used_b; showB();
+    const s = r.stats;
+    $("fstats").textContent = `A ${s.kept_a}（移過來）+ B ${s.kept_b} = ${s.n} strands` +
+      (s.moved_out ? ` · ${s.moved_out} 根 A 髮絲移出頭皮（略過）` : "") +
+      `\nB 被蓋掉 ${(100 * s.mask0_frac).toFixed(1)} % 的髮根區` +
+      (s.preset !== "none" ? ` → 精修後 ${(100 * s.mask_frac).toFixed(1)} %` : "") + (s.lam != null ? ` · λ ${s.lam.toFixed(1)}` : "") +
+      ` · ${s.ms} ms（來回 ${Math.round(performance.now() - t0)} ms）` +
+      (s.perm ? !s.perm.n_changed ? "\nPerm：沒有接縫（只有一個來源），未改動" : `\nPerm：貼圖擬合誤差 ${s.perm.fit_pos_err_cm.toFixed(2)} cm · 投影後對輸入 ${s.perm.proj_pos_err_cm.toFixed(2)} cm · ${s.perm.cached ? "沿用上一次投影" : (s.perm.ms / 1000).toFixed(1) + " s"}` +
+        `\nPerm 改動 ${s.perm.n_changed} / ${s.perm.n} 根` + (s.perm.seam_diff_cm ? ` · 接縫兩側髮絲差異 ${s.perm.seam_diff_cm.map(x => x.toFixed(2)).join(" → ")} cm` : "") : "");
+    $("show_pre").hidden = !s.perm;
+    if (!s.perm && showMode === "pre") $("show").children[0].click();
+    $("bstats").textContent = `保留 ${s.kept_b} 根，移除 ${Bloaded.n_strands - s.kept_b} 根`;
+    status(`融合完成（精修 ${ra.preset}）`);
+  } catch (e) { status(e.message, true); }
+  inflight = false; $("fuse").disabled = false; updateBadge();
+  if (pendingRun) { const m = pendingManual; pendingManual = false; run(m); }
+}
+async function view() {
+  if (!fused) return;
+  if (vInflight) { vPending = true; return; }
+  vInflight = true; vPending = false;
+  try { $("prev").src = (await api("drag_view", params())).preview; } catch (e) { status(e.message, true); }
+  vInflight = false;
+  if (vPending) view();
+}
+$("fuse").onclick = () => run(true);
+$("preset").onchange = () => { $("maxs").disabled = $("preset").value === "none"; updateBadge(); run(); };
+$("maxs").onchange = $("pband").onchange = () => updateBadge();
+$("perm").onchange = () => { $("pband").disabled = !$("perm").value; updateBadge(); };
+$("scalp").onchange = () => view();
+// progress of the running fusion (GET /api/fusion_progress every 0.5 s while drag_run is in flight; shown after 0.4 s)
+function fmtSec(s) { s = Math.max(0, Math.round(s)); return s < 60 ? s + " s" : Math.floor(s / 60) + " 分 " + String(s % 60).padStart(2, "0") + " 秒"; }
+function progressPoll() {
+  let alive = true, timer = null;
+  const tick = async () => {
+    if (!alive) return;
+    try {
+      const p = await api("fusion_progress");
+      if (!alive) return;
+      if (p.running) {
+        $("fprog").hidden = false; $("fbar").value = p.frac;
+        $("ftxt").textContent = `${p.step}/${p.steps} ${p.label} · ${(100 * p.frac).toFixed(0)} % · 已 ${fmtSec(p.elapsed)} · ` +
+          (p.eta == null ? "剩餘時間估計中" : `剩約 ${fmtSec(p.eta)}${p.learned ? "" : "（首次，粗估）"}`);
+      }
+    } catch (e) {}
+    if (alive) timer = setTimeout(tick, 500);
+  };
+  timer = setTimeout(tick, 400);
+  return {stop() { alive = false; clearTimeout(timer); $("fprog").hidden = true; }};
+}
+$("orient").onchange = () => { updateBadge(); run(); };
+$("thr").oninput = () => $("thrv").textContent = (+$("thr").value).toFixed(2);
+$("thr").onchange = () => A.predict();
+$("colors").onchange = () => view();
+$("show").addEventListener("click", e => {
+  if (!e.target.dataset.s) return; showMode = e.target.dataset.s;
+  for (const b of $("show").children) b.classList.toggle("on", b === e.target);
+  $("scalp").style.display = showMode === "scalp" ? "" : "none"; view();
+});
+$("yaw").oninput = () => { $("yawv").textContent = $("yaw").value + "°"; view(); };
+$("pitch").oninput = () => { $("pitchv").textContent = $("pitch").value + "°"; view(); };
+$("front").onclick = () => { $("yaw").value = 0; $("pitch").value = 0; $("yawv").textContent = "0°"; $("pitchv").textContent = "0°"; view(); };
+let drag = null;
+$("prev").addEventListener("pointerdown", e => { drag = [e.clientX, +$("yaw").value]; $("prev").setPointerCapture(e.pointerId); });
+$("prev").addEventListener("pointermove", e => {
+  if (!drag) return;
+  const y = wrapYaw(drag[1] + Math.round((e.clientX - drag[0]) / 30) * 15);
+  if (y != +$("yaw").value) { $("yaw").value = y; $("yaw").oninput(); }
+});
+$("prev").addEventListener("pointerup", () => drag = null);
+$("run").onchange = async () => {
+  status("loading model " + $("run").value + " ...");
+  try { await api("model", {run: $("run").value}); status("model " + $("run").value); A.viewInfo(); A.predict(); }
+  catch (e) { status(e.message, true); }
+};
+$("save").onclick = async () => {
+  try { const r = await api("drag_save", params()); status("saved " + r.dir); } catch (e) { status(e.message, true); }
+};
+setInterval(async () => { try { $("log").textContent = (await api("log")).log.slice().reverse().join("\n"); } catch (e) {} }, 3000);
+
+(async () => {
+  const L = await api("fusion_list");
+  viewRuns = L.view_runs || [];
+  for (const r of L.runs) {
+    const o = document.createElement("option"); o.value = r; o.textContent = viewRuns.includes(r) ? r + "（多視角）" : r;
+    $("run").appendChild(o);
+  }
+  $("run").value = L.run;
+  if (viewRuns.length && !viewRuns.includes(L.run)) {
+    $("run").value = viewRuns[0];
+    try { await api("model", {run: viewRuns[0]}); } catch (e) { status(e.message, true); }
+  }
+  for (const p of L.presets) $("preset").add(new Option(p, p));
+  $("preset").value = "none"; $("maxs").disabled = true;
+  if (!L.perm) { $("perm").disabled = true; $("perm").title = "找不到 ../perm/hair_models/perm_v1.0"; }
+  fillSpecList(L);
+  setHead();
+  // A provides the region (a special hairstyle, braid first, by default); B is the base
+  if (L.current.da) { A.spec.value = L.current.da; A.load(); }
+  else A.spec.value = L.default_b || (L.hairs[0] || {}).spec || "";
+  const normal = L.hairs.find(h => h.group !== "haircs special");
+  if (L.current.db) { $("bspec").value = L.current.db; loadB(); }
+  else $("bspec").value = (normal || L.hairs[0] || {}).spec || "";
+})();
+</script>
+</body>
+</html>
