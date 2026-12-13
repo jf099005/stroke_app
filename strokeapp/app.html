@@ -24,7 +24,7 @@
   #draw { cursor:crosshair; touch-action:none; }
   .tools { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px; color:var(--dim); }
   .tabs { white-space:nowrap; } .tabs button { padding:2px 8px; } button:disabled { opacity:.4; cursor:default; }
-  #prev { cursor:grab; }
+  #prev { cursor:grab; user-select:none; }
   #stats { font-family:ui-monospace, monospace; color:var(--dim); margin-top:6px; min-height:2.8em; white-space:pre-wrap; }
   #status { margin-left:auto; color:var(--dim); max-width:520px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #status.err { color:#ff7a7a; }

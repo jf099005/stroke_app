@@ -31,7 +31,7 @@
   .stats { font-family:ui-monospace, monospace; color:var(--dim); margin-top:6px; min-height:1.4em; white-space:pre-wrap; }
   #status { margin-left:auto; color:var(--dim); max-width:560px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #status.err { color:#ff7a7a; }
-  #prev { cursor:grab; }
+  #prev { cursor:grab; user-select:none; }
   #masks { width:100%; image-rendering:pixelated; display:block; margin-top:6px; }
   .cap { display:flex; color:var(--dim); font-size:11px; } .cap span { flex:1; text-align:center; }
   input[type=range] { vertical-align:middle; }
@@ -107,7 +107,7 @@
     <h3>融合結果（拖曳旋轉）<span class="grow"></span>
       <span class="tabs" id="show"><button data-s="hair" class="on">髮型</button><button data-s="pre" id="show_pre" hidden title="Perm 投影前（放置 / 精修的結果）">Perm 前</button><button data-s="scalp" title="B 的頭皮：A 放置區域（A 色）/ B 保留（B 色）">頭皮 mask</button></span>
       <select id="scalp" title="頭皮 mask" style="display:none"><option value="mask">最終 mask（精修後）</option><option value="mask0">放置區域（精修前）</option></select></h3>
-    <div id="fbadge">尚未融合</div>
+    <div id="fbadge">尚未融合：先顯示 B 的頭皮與髮根區（在 A 圈選後才有結果）</div>
     <div class="stage"><img id="prev" alt="" draggable="false"></div>
     <div class="tools">
       yaw <input id="yaw" type="range" min="-180" max="180" step="15" value="0" style="width:140px"><span id="yawv">0°</span>
@@ -193,6 +193,7 @@ async function loadB() {
     $("bstats").textContent = r.root_uv ? "" : "⚠ 無 root_uv：不能拖曳融合";
     api("fusion_list").then(fillSpecList).catch(() => {});
     status(`loaded B: ${r.name}`);
+    if (!fused) view();
     await refreshSource(); run();
   } catch (e) { status(e.message, true); }
 }
@@ -220,7 +221,8 @@ async function refreshSource() {
     const r = await api("drag_source", {});
     const d = pixels(await imgOf(r.tex), N);
     for (let i = 0; i < N * N; i++) { src[i] = d[4 * i] > 127; regB[i] = d[4 * i + 1] > 127; valid[i] = d[4 * i + 2] > 127; }
-    cen = r.cen; srcPx = r.src_px; runGen++; paint(); updateBadge();
+    cen = r.cen; srcPx = r.src_px; runGen++; uvView = null; paint();      // the flat texture is drawn from valid
+    updateBadge();
   } catch (e) { status(e.message, true); }
 }
 async function headView(yaw, pitch) {
@@ -331,7 +333,7 @@ $("smode").addEventListener("click", e => {
 $("hyaw").oninput = () => { $("hyawv").textContent = fmtYaw(+$("hyaw").value); setHead(); };
 $("hpitch").oninput = () => { $("hpitchv").textContent = $("hpitch").value + "°"; setHead(); };
 for (const b of $("hquick").children) b.onclick = () => { $("hyaw").value = b.dataset.y; $("hyaw").oninput(); };
-for (const id of ["col_a", "col_b"]) $(id).addEventListener("input", () => { paint(); if (fused && ($("colors").value === "source" || showMode === "scalp")) view(); });
+for (const id of ["col_a", "col_b"]) $(id).addEventListener("input", () => { paint(); if (!fused || ($("colors").value === "source" || showMode === "scalp")) view(); });
 
 // ---------------------------------------------------------------- fusion (one in flight, latest wins)
 let pendingManual = false, showMode = "hair", inflight = false, pendingRun = false, vInflight = false, vPending = false, shown = null, runGen = 0;
@@ -344,7 +346,7 @@ const placeKey = () => JSON.stringify([place.d, place.deg, $("orient").value, re
 const autoOk = () => $("auto").checked && $("preset").value === "none" && !$("perm").value;   // refine presets / Perm are slow: only on the button
 function updateBadge() {
   const b = $("fbadge");
-  if (!shown) { b.className = ""; b.textContent = inflight ? "融合中 ..." : "尚未融合"; return; }
+  if (!shown) { b.className = ""; b.textContent = inflight ? "融合中 ..." : "尚未融合：先顯示 B 的頭皮與髮根區（在 A 圈選後才有結果）"; return; }
   const stale = shown.key !== placeKey();
   b.className = inflight ? "run" : stale ? "stale" : "ok";
   b.innerHTML = (inflight ? "<b>⏳ 融合中</b> · " : stale ? "<b>⚠ 位置 / 圈選 / 設定已改</b>" +
@@ -384,10 +386,10 @@ async function run(manual) {
   if (pendingRun) { const m = pendingManual; pendingManual = false; run(m); }
 }
 async function view() {
-  if (!fused) return;
-  if (vInflight) { vPending = true; return; }
+  if (vInflight) { vPending = true; return; }      // before the first fusion: the bald heads with the root regions
   vInflight = true; vPending = false;
-  try { $("prev").src = (await api("drag_view", params())).preview; } catch (e) { status(e.message, true); }
+  const f = fused;
+  try { const r = await api("drag_view", {...params(), fused: f}); if (f === fused) $("prev").src = r.preview; } catch (e) { status(e.message, true); }
   vInflight = false;
   if (vPending) view();
 }
@@ -462,7 +464,7 @@ setInterval(async () => { try { $("log").textContent = (await api("log")).log.sl
   $("preset").value = "none"; $("maxs").disabled = true;
   if (!L.perm) { $("perm").disabled = true; $("perm").title = "找不到 ../perm/hair_models/perm_v1.0"; }
   fillSpecList(L);
-  setHead();
+  setHead(); refreshSource(); view();
   // A provides the region (a special hairstyle, braid first, by default); B is the base
   if (L.current.da) { A.spec.value = L.current.da; A.load(); }
   else A.spec.value = L.default_b || (L.hairs[0] || {}).spec || "";

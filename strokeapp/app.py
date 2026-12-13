@@ -42,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DRAG_HTML = os.path.join(HERE, "drag.html")
 RECENT = os.path.join(OUT, "recent.json")     # recently loaded hairs (both pages), newest first
 N_RECENT = 15
+RECENT_LOCK = threading.Lock()                 # A and B are loaded at the same time when a page is reopened
 FUSION_DEFAULT_B = ("braid", "twintails", "double_bun", "ponytail", "bun")   # fusion B default: a special hairstyle
 
 
@@ -56,12 +57,14 @@ def add_recent(spec, image, name):
     if not spec.startswith("sample:"):         # a path relative to the launch folder -> absolute
         spec = os.path.abspath(os.path.expanduser(spec))
     image = os.path.abspath(os.path.expanduser(image)) if image else None
-    r = [x for x in recent() if (x.get("spec"), x.get("image")) != (spec, image)]
-    r = [dict(spec=spec, image=image, name=name, t=time.strftime("%Y-%m-%d %H:%M"))] + r
-    os.makedirs(OUT, exist_ok=True)
-    tmp = RECENT + ".tmp"
-    json.dump(r[:N_RECENT], open(tmp, "w"), indent=1, ensure_ascii=False)
-    os.replace(tmp, RECENT)
+    with RECENT_LOCK:
+        r = [x for x in recent() if (x.get("spec"), x.get("image")) != (spec, image)]
+        r = [dict(spec=spec, image=image, name=name, t=time.strftime("%Y-%m-%d %H:%M"))] + r
+        os.makedirs(OUT, exist_ok=True)
+        tmp = RECENT + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(r[:N_RECENT], f, indent=1, ensure_ascii=False)
+        os.replace(tmp, RECENT)
 
 
 def fusion_default_b(hairs):
@@ -465,10 +468,20 @@ class App:
             self.hviews[k] = raster.head_view(*k)
         return self.hviews[k]
 
+    def _root_head(self, q, slot, rgb):
+        """a slot's bald head with its root region in one color (plain head: not loaded / no root_uv)"""
+        s = self.fs.get(slot)
+        tex = np.full((256, 256, 3), np.nan)
+        if s is not None and s.hair.root_uv is not None:
+            tex[fusion.region_of(s.hair.root_uv)] = rgb
+        return raster.shade_head(self._hview(float(q.get("yaw", 0)), float(q.get("pitch", 0))), tex)
+
     def _fpreview(self, q):
-        """the fused hair, or (show = scalp) A's and B's bald heads with their scalp textures (q.scalp: mask / mask0 / prob)"""
-        if self.fz is None:
-            return None
+        """the fused hair, or (show = scalp) A's and B's bald heads with their scalp textures (q.scalp: mask / mask0 / prob);
+        no fusion yet (or the page has none: q.fused = false): the bald heads, A's roots in A's color, B's unused (gray)"""
+        if self.fz is None or q.get("fused") is False:
+            ca = live.srgb_to_lin(np.float32(hex_rgb(q.get("col_a", "#3a6ee8"))))
+            return raster.two_heads([self._root_head(q, "a", ca), self._root_head(q, "b", (0.3, 0.3, 0.3))])
         yaw, pitch = float(q.get("yaw", 0)), float(q.get("pitch", 0))
         if q.get("show") == "scalp":
             cols = [live.srgb_to_lin(np.float32(hex_rgb(q.get(k, d)))) for k, d in (("col_a", "#3a6ee8"),
@@ -644,10 +657,11 @@ class App:
         return v
 
     def _dpreview(self, q, z=None):
-        """the fused hair, or (show = scalp) B's bald head: the placed region in A's color, the rest of B's roots in B's"""
+        """the fused hair, or (show = scalp) B's bald head: the placed region in A's color, the rest of B's roots in B's;
+        no fusion yet (or the page has none: q.fused = false): B's bald head, its roots in B's color"""
         z = z or self.dz
-        if z is None:
-            return None
+        if z is None or q.get("fused") is False:
+            return self._root_head(q, "db", live.srgb_to_lin(np.float32(hex_rgb(q.get("col_b", "#f0a020")))))
         yaw, pitch = float(q.get("yaw", 0)), float(q.get("pitch", 0))
         if q.get("show") == "scalp":
             ca, cb = [live.srgb_to_lin(np.float32(hex_rgb(q.get(k, d)))) for k, d in (("col_a", "#3a6ee8"),

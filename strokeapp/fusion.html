@@ -31,7 +31,7 @@
   .stats { font-family:ui-monospace, monospace; color:var(--dim); margin-top:6px; min-height:1.4em; white-space:pre-wrap; }
   #status { margin-left:auto; color:var(--dim); max-width:560px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #status.err { color:#ff7a7a; }
-  #prev { cursor:grab; }
+  #prev { cursor:grab; user-select:none; }
   #masks { width:100%; image-rendering:pixelated; display:block; margin-top:6px; }
   .cap { display:flex; color:var(--dim); font-size:11px; } .cap span { flex:1; text-align:center; }
   input[type=range] { vertical-align:middle; }
@@ -80,7 +80,7 @@
       <span class="tabs" id="show"><button data-s="hair" class="on">髮型</button><button data-s="pre" id="show_pre" hidden title="Perm 投影前（融合 / 精修的結果）">Perm 前</button><button data-s="scalp" title="A、B 兩顆無頭髮的人頭，各自的髮根區域依 mask 著色：A 頭 = 保留（A 色）/ 換成 B（B 色），B 頭 = 取用（B 色）/ 未用（灰）">頭皮 mask</button></span>
       <select id="scalp" title="頭皮著色"><option value="mask">最終 mask</option><option value="mask0">第 1 階段 mask（精修前）</option><option value="prob">各自機率</option></select>
     </h3>
-    <div id="fbadge">尚未融合</div>
+    <div id="fbadge">尚未融合：先顯示 A、B 的頭皮與髮根區（圈選後融合才有結果）</div>
     <div class="stage"><img id="prev" alt="" draggable="false"></div>
     <div class="tools">
       yaw <input id="yaw" type="range" min="-180" max="180" step="15" value="0" style="width:140px"><span id="yawv">0°</span>
@@ -144,7 +144,7 @@ function fparams() {
           col_a: $("col_a").value, col_b: $("col_b").value, show: showMode, scalp: $("scalp").value};
 }
 
-const hooks = {changed() { strokeGen++; updateBadge(); }, loaded() { strokeGen++; updateBadge(); },
+const hooks = {changed() { strokeGen++; updateBadge(); }, loaded() { strokeGen++; updateBadge(); if (!fused) view(); },
                predicted() { if ($("auto").checked) fuse(); }, fused: () => fused};
 const A = new Slot("a", "A：底（保留的髮型）", "#4da3ff", hooks), B = new Slot("b", "B：提供圈選區域的頭髮", "#ffb02e", hooks);
 
@@ -188,7 +188,7 @@ function updateBadge() {
     b.className = "err";
     b.innerHTML = `<b>✗ ${hms(lastError.at)} 融合失敗</b>（精修 ${lastError.cfg.preset}）：${lastError.msg}<br>${prev}`;
   } else if (!shown) {
-    b.className = ""; b.textContent = "尚未融合";
+    b.className = ""; b.textContent = "尚未融合：先顯示 A、B 的頭皮與髮根區（圈選後融合才有結果）";
   } else {
     const d = cfgDiff(shown);
     b.className = d.length ? "stale" : "ok";
@@ -253,10 +253,10 @@ function progressPoll() {
   return {stop() { alive = false; clearTimeout(timer); $("fprog").hidden = true; }};
 }
 async function view() {
-  if (!fused) return;
-  if (vInflight) { vPending = true; return; }
+  if (vInflight) { vPending = true; return; }      // before the first fusion: the bald heads with the root regions
   vInflight = true; vPending = false;
-  try { $("prev").src = (await api("fusion_view", fparams())).preview; } catch (e) { status(e.message, true); }
+  const f = fused;
+  try { const r = await api("fusion_view", {...fparams(), fused: f}); if (f === fused) $("prev").src = r.preview; } catch (e) { status(e.message, true); }
   vInflight = false;
   if (vPending) view();
 }
@@ -321,7 +321,7 @@ setInterval(async () => { try { $("log").textContent = (await api("log")).log.sl
   for (const p of L.presets) { const o = document.createElement("option"); o.value = o.textContent = p; $("preset").appendChild(o); }
   $("preset").value = "none";
   if (!L.perm) { $("perm").disabled = true; $("perm").title = "找不到 ../perm/hair_models/perm_v1.0"; }
-  fillSpecList(L);
+  fillSpecList(L); view();
   for (const [k, S] of [["a", A], ["b", B]]) {
     if (L.current[k]) { S.spec.value = L.current[k]; S.load(); }
     else if (k === "b" && L.default_b) S.spec.value = L.default_b;      // B: a special hairstyle (braid) by default
