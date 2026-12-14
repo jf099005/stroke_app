@@ -73,7 +73,7 @@
       挑染色 <input id="color" type="color" value="#ff3399">
       base 色 <input id="base_on" type="checkbox" title="勾選以覆寫：預設取照片中頭髮的中位色"><input id="basecol" type="color" value="#5a3b28">
       <label><input id="live" type="checkbox" checked> 邊畫邊算</label>
-      門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span>
+      門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span> <button id="one" title="模型選到的髮絲在頭皮上分成好幾塊時，只留髮絲最多的一塊連續區域，其餘不選（在 Wisp 投票之後）。挑染本來就常是很多條，所以這頁預設關">單一區域：關</button>
   <label title="把整頭髮絲依形狀與位置分成一撮一撮（wisp；Strands2Cards 的方法：髮根 + PCA 16 維，k-means），最後的選取以撮為單位：一撮中過半的髮絲被模型選到就整撮選取，否則整撮不選。撮數越多、每撮越細">Wisp 投票</label><select id="wisps">
     <option value="0">不使用</option><option value="300">300 撮</option><option value="500">500 撮</option><option value="1000">1000 撮</option><option value="2000" selected>2000 撮</option><option value="4000">4000 撮</option></select>
     </div>
@@ -137,7 +137,7 @@ async function api(name, body) {
 }
 function params() {
   return {color: $("color").value, base: $("base_on").checked ? $("basecol").value : null, mode: $("mode").value,
-          yaw: +$("yaw").value, pitch: +$("pitch").value, threshold: +$("thr").value, wisps: +$("wisps").value, gt: $("gt").checked,
+          yaw: +$("yaw").value, pitch: +$("pitch").value, threshold: +$("thr").value, wisps: +$("wisps").value, one_region: oneRegion(), gt: $("gt").checked,
           show: showMode, draw_yaw: dyaw, ...pz.params()};
 }
 
@@ -223,7 +223,7 @@ async function predict(force) {
     const s = r.stats, f = v => (v == null || isNaN(v)) ? "–" : v.toFixed(3);
     $("stats").textContent = s.empty ? "（無筆畫）" :
       `net ${s.ms_net} ms · total ${s.ms} ms · round trip ${Math.round(performance.now() - t0)} ms\n` +
-      `挑染髮絲 ${(100 * s.pred_frac).toFixed(1)} % · 正面挑染像素 ${s.front_hl_px}` + wispText(s.wisps) +
+      `挑染髮絲 ${(100 * s.pred_frac).toFixed(1)} % · 正面挑染像素 ${s.front_hl_px}` + wispText(s.wisps) + regionText(s.region) +
       (s.views && (s.views.length > 1 || s.views[0] !== 0) ? ` · 筆畫視角 ${s.views.map(v => (v > 0 ? "+" : "") + v + "°").join(", ")}` : "") +
       (s.iou_all != null ? `\nvs GT：全部髮絲 IoU ${f(s.iou_all)} · 正面 2D IoU ${f(s.iou2d_front)}` : "");
     status("ok");
@@ -290,6 +290,7 @@ $("tabs").addEventListener("click", e => {
 $("size").oninput = () => $("sizev").textContent = $("size").value;
 $("thr").oninput = () => $("thrv").textContent = (+$("thr").value).toFixed(2);
 $("thr").onchange = $("wisps").onchange = () => predict(true);
+bindOneRegion(() => predict(true));
 $("tools").addEventListener("click", e => {
   if (!e.target.dataset.tool) return;
   tool = e.target.dataset.tool;

@@ -304,7 +304,8 @@ class App:
             sts = {int(y): dataurl_mask(u) for y, u in q["strokes"].items()}
         else:
             sts = {0: dataurl_mask(q["stroke"])}
-        r = self.s.predict_multi(sts, float(q.get("threshold", 0.5)), int(q.get("wisps") or 0))
+        r = self.s.predict_multi(sts, float(q.get("threshold", 0.5)), int(q.get("wisps") or 0),
+                                 bool(q.get("one_region")))
         self.r, self.strokes = r, sts
         self.stroke = sts.get(0, np.zeros((512, 512), bool))
         out = self._outputs(q, r)
@@ -393,7 +394,8 @@ class App:
     def _add_result(self, page, q, z, inputs, **args):
         """keep z as the tab's result, with its inputs (_inputs); its other yaws are rendered in the background (~0.6 s each) until it is replaced or closed"""
         tab, R = str(q.get("tab")), self.results[page]
-        z.update(page=page, views={}, jit=raster.strand_jitter(len(z["positions"])), args=args, **inputs)
+        z.update(page=page, views={}, jit=raster.strand_jitter(len(z["positions"])),
+                 args=dict(args, one_region=any(p["one_region"] for p in inputs["pred"] if p)), **inputs)
         with self.vlock:
             R[tab] = z
             R.move_to_end(tab)
@@ -470,7 +472,8 @@ class App:
             sts = {int(y): dataurl_mask(u) for y, u in q["strokes"].items()}
         else:
             sts = {0: dataurl_mask(q["stroke"])}
-        r = s.predict_multi(sts, float(q.get("threshold", 0.5)), int(q.get("wisps") or 0))
+        r = s.predict_multi(sts, float(q.get("threshold", 0.5)), int(q.get("wisps") or 0),
+                            bool(q.get("one_region")))
         self.fr[slot], self.fst[slot] = r, {y: st for y, st in sts.items() if st.any()}
         y = int(q.get("draw_yaw", 0))
         return dict(slot=slot, labels=b64img(s.labels_overlay(r)), stats=r["stats"], draw_yaw=y,
@@ -703,9 +706,12 @@ class App:
             sa, sb = self.fs["a"], self.fs["b"]
             inputs = self._inputs(("a", "b"))
             thr = float(q.get("threshold", 0.5))
-            pb = self.fr["b"]["prob"] if "b" in self.fr else np.zeros(len(sb.hair.positions), np.float32)
-            z = fusion.run(sa.hair, self.fr["a"]["prob"], sb.hair, pb, combine, q.get("preset", "none"), thr,
-                           int(q.get("max_strands") or 0) or None, log=self.say, prog=prog, perm=self._perm_opts(q), latent=self._latent_sigma(q))
+            # merged masks: the one region is taken of the merged mask, not per hair (two single regions may hardly overlap)
+            pk = "prob_all" if combine in ("weighted", "mean") else "prob"
+            pb = self.fr["b"][pk] if "b" in self.fr else np.zeros(len(sb.hair.positions), np.float32)
+            z = fusion.run(sa.hair, self.fr["a"][pk], sb.hair, pb, combine, q.get("preset", "none"), thr,
+                           int(q.get("max_strands") or 0) or None, log=self.say, prog=prog, perm=self._perm_opts(q), latent=self._latent_sigma(q),
+                           one_region=self.fr["a"]["one_region"])
             self._add_result("fusion", q, z, inputs, combine=combine, preset=q.get("preset", "none"), threshold=thr,
                              max_strands=q.get("max_strands"), perm=self._perm_opts(q), latent=self._latent_sigma(q))
         finally:

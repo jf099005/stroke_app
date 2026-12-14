@@ -216,7 +216,7 @@ class Slot {
       const strokes = {};
       for (const y of this.drawnViews()) strokes[y] = this.masks[y].toDataURL("image/png");
       if (!Object.keys(strokes).length) strokes[0] = this.masks[0].toDataURL("image/png");
-      const r = await api("fusion_predict", {slot: this.slot, strokes, draw_yaw: this.dyaw, threshold: +$("thr").value, wisps: +$("wisps").value});
+      const r = await api("fusion_predict", {slot: this.slot, strokes, draw_yaw: this.dyaw, threshold: +$("thr").value, wisps: +$("wisps").value, one_region: oneRegion()});
       this.imgs.labels = {0: r.labels};
       if (r.draw_yaw) this.imgs.labels[r.draw_yaw] = r.labels_view;
       this.imgs.used = {}; this.hasStroke = !r.stats.empty;
@@ -224,7 +224,7 @@ class Slot {
       this.show();
       const vs = r.stats.views || [];
       this.statsEl.textContent = r.stats.empty ? "（無筆畫）" :
-        `選到髮絲 ${(100 * r.stats.pred_frac).toFixed(1)} % · net ${r.stats.ms_net} ms` + wispText(r.stats.wisps) +
+        `選到髮絲 ${(100 * r.stats.pred_frac).toFixed(1)} % · net ${r.stats.ms_net} ms` + wispText(r.stats.wisps) + regionText(r.stats.region) +
         (vs.length > 1 || (vs.length && vs[0] !== 0) ? ` · 筆畫視角 ${vs.map(fmtYaw).join(", ")}` : "");
       if (this.dyaw !== r.draw_yaw) this.setView(this.dyaw);      // view changed meanwhile: its labels
       status("ok");

@@ -56,7 +56,7 @@
 <header>
   <b>拖曳融合</b><a href="/fusion">← 圈選融合</a><a href="/">單一髮型挑染</a>
   <label>模型</label><select id="run"></select>
-  門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span>
+  門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span> <button id="one" class="on" title="模型選到的髮絲在頭皮上分成好幾塊時，只留髮絲最多的一塊連續區域，其餘不選（在 Wisp 投票之後）。關掉就可以一次選好幾個區域">單一區域：開</button>
   <label title="把整頭髮絲依形狀與位置分成一撮一撮（wisp；Strands2Cards 的方法：髮根 + PCA 16 維，k-means），最後的選取以撮為單位：一撮中過半的髮絲被模型選到就整撮選取，否則整撮不選。撮數越多、每撮越細">Wisp 投票</label><select id="wisps">
     <option value="0">不使用</option><option value="300" selected>300 撮</option><option value="500">500 撮</option><option value="1000">1000 撮</option><option value="2000">2000 撮</option><option value="4000">4000 撮</option></select>
   <label title="fusion_refine preset；none 以外要按「融合」才跑（每頭 2 萬髮絲約 15 s）；base(kung) = 對照組：學姐論文的方法（img2hair_kung_mul2.py），用同一張 mask 在潛在貼圖上高斯混合後重新取樣、解碼全部髮絲">精修</label><select id="preset"></select>
@@ -463,6 +463,7 @@ function progressPoll() {
 $("orient").onchange = () => { updateBadge(); run(); };
 $("thr").oninput = () => $("thrv").textContent = (+$("thr").value).toFixed(2);
 $("thr").onchange = $("wisps").onchange = () => A.predict();
+bindOneRegion($("thr").onchange);
 // zoom of the preview and the close-ups of the junction (preview.js)
 const pz = new PrevZoom($("prev"), {view: () => view(), two: () => false});
 const ph = new PermHeadPanel($("permhead"), {name: "drag_view", params: params, pz, view: () => view()});

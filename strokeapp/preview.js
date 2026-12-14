@@ -183,6 +183,18 @@ function wispText(w) {
   return w ? ` · wisp 投票（${w.n} 撮）：${w.selected} 撮選取，補進 ${w.added}、去掉 ${w.removed} 根` : "";
 }
 
+// the "one region" button (#one): only one connected area of the scalp stays selected (strokeapp/region.py)
+const oneRegion = () => $("one").classList.contains("on");
+function bindOneRegion(changed) {
+  $("one").onclick = () => {
+    $("one").textContent = "單一區域：" + ($("one").classList.toggle("on") ? "開" : "關");
+    changed();
+  };
+}
+function regionText(g) {
+  return g && g.dropped ? ` · 單一區域：${g.parts > 1 ? `${g.parts} 塊只留最大的一塊，` : ""}去掉 ${g.dropped} 根` : "";
+}
+
 // result tabs: each keeps one fusion result (on the server, by tab id) and the settings it was made with; a fusion
 // replaces the result of the tab it was started in. Angle, zoom, colors and the kind of view are shared by all tabs.
 class ResultTabs {

@@ -269,8 +269,10 @@ class _Sub:
 
 
 def run(hair_a, prob_a, hair_b, prob_b, combine="a", preset="none", threshold=0.5, max_strands=None, log=print,
-        prog=None, perm=None, latent=None):
-    """max_strands: subsample each head to at most this many strands first (refine presets take ~4 min on 2 x 100 k);
+        prog=None, perm=None, latent=None, one_region=False):
+    """one_region: the stage-1 mask keeps its largest connected piece only (merged A / B masks, subsampled hairs;
+    "prob" of live.Session.predict_multi(one_region) is in one piece already, for merged masks give its "prob_all");
+    max_strands: subsample each head to at most this many strands first (refine presets take ~4 min on 2 x 100 k);
     prog: a Progress (stages begin here; the caller finishes it); perm: None, or options for strokeapp.perm.refine =
     the fused hair (after the combine / preset) projected into Perm's parameter space and decoded, same roots;
     latent: sigma (texels) of the Gaussian-mask blend in the strand VAE's latent space before that, None = off"""
@@ -315,6 +317,9 @@ def run(hair_a, prob_a, hair_b, prob_b, combine="a", preset="none", threshold=0.
         else:
             ws = [f.evidence(h.root_uv, _visible(h.positions)) for h in hairs] if combine == "weighted" else None
             mask0, _ = f.combine(maps, region, weights=ws)
+        if one_region:
+            from strokeapp import region as rg
+            mask0 = rg.largest(mask0)
         if not mask0.any():
             log("fusion: empty mask (nothing of A marked) -> the result is A")
         heads = [dict(positions=h.positions, root_uv=h.root_uv) for h in hairs]
