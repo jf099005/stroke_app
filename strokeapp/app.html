@@ -74,6 +74,8 @@
       base 色 <input id="base_on" type="checkbox" title="勾選以覆寫：預設取照片中頭髮的中位色"><input id="basecol" type="color" value="#5a3b28">
       <label><input id="live" type="checkbox" checked> 邊畫邊算</label>
       門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span>
+  <label title="把整頭髮絲依形狀與位置分成一撮一撮（wisp；Strands2Cards 的方法：髮根 + PCA 16 維，k-means），最後的選取以撮為單位：一撮中過半的髮絲被模型選到就整撮選取，否則整撮不選。撮數越多、每撮越細">Wisp 投票</label><select id="wisps">
+    <option value="0">不使用</option><option value="300">300 撮</option><option value="500">500 撮</option><option value="1000">1000 撮</option><option value="2000" selected>2000 撮</option><option value="4000">4000 撮</option></select>
     </div>
   </section>
 
@@ -92,7 +94,7 @@
   </section>
 
   <section class="panel">
-    <h3>3D 預覽（拖曳旋轉）<span class="grow"></span>
+    <h3>3D 預覽（拖曳旋轉、滾輪放大）<span class="grow"></span>
       <span class="tabs" id="show"><button data-s="hair" class="on">髮型</button><button data-s="scalp" title="無頭髮的人頭：頭皮依挑染髮絲的比例著色（base 色 → 挑染色）">頭皮</button></span>
       <label><input id="gt" type="checkbox"> 顯示 GT</label></h3>
     <div class="stage"><img id="prev" alt="" draggable="false"></div>
@@ -106,6 +108,7 @@
 <div id="log"></div>
 
 <script src="/picker.js"></script>
+<script src="/preview.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const draw = $("draw"), dctx = draw.getContext("2d");
@@ -118,6 +121,7 @@ function maskOf(y) {
 let dyaw = 0, mask = maskOf(0), mctx = mask.getContext("2d"), dview = null;
 let preciseImg = null, showPrecise = false, tab = "photo", last = null, loaded = null;
 let showMode = "hair";
+const pz = new PrevZoom($("prev"), {view: () => view()});
 let drawing = false, erasing = false, lastPt = null, undo = [], tool = "brush", ringPath = null;
 const ring = document.createElement("canvas"); ring.width = ring.height = 512;      // the ring stroke being drawn
 const rctx = ring.getContext("2d");
@@ -133,8 +137,8 @@ async function api(name, body) {
 }
 function params() {
   return {color: $("color").value, base: $("base_on").checked ? $("basecol").value : null, mode: $("mode").value,
-          yaw: +$("yaw").value, pitch: +$("pitch").value, threshold: +$("thr").value, gt: $("gt").checked,
-          show: showMode, draw_yaw: dyaw};
+          yaw: +$("yaw").value, pitch: +$("pitch").value, threshold: +$("thr").value, wisps: +$("wisps").value, gt: $("gt").checked,
+          show: showMode, draw_yaw: dyaw, ...pz.params()};
 }
 
 // ---------------------------------------------------------------- drawing
@@ -214,12 +218,12 @@ async function predict(force) {
     const t0 = performance.now();
     const strokes = {};
     for (const y of Object.keys(masks)) strokes[y] = masks[y].toDataURL("image/png");
-    const r = await api("predict", {...params(), strokes});
-    last = r; show(); $("prev").src = ($("gt").checked && r.gt_preview) ? r.gt_preview : r.preview;
+    const q = params(), r = await api("predict", {...q, strokes});
+    last = r; show(); pz.show(($("gt").checked && r.gt_preview) ? r.gt_preview : r.preview, q.win);
     const s = r.stats, f = v => (v == null || isNaN(v)) ? "–" : v.toFixed(3);
     $("stats").textContent = s.empty ? "（無筆畫）" :
       `net ${s.ms_net} ms · total ${s.ms} ms · round trip ${Math.round(performance.now() - t0)} ms\n` +
-      `挑染髮絲 ${(100 * s.pred_frac).toFixed(1)} % · 正面挑染像素 ${s.front_hl_px}` +
+      `挑染髮絲 ${(100 * s.pred_frac).toFixed(1)} % · 正面挑染像素 ${s.front_hl_px}` + wispText(s.wisps) +
       (s.views && (s.views.length > 1 || s.views[0] !== 0) ? ` · 筆畫視角 ${s.views.map(v => (v > 0 ? "+" : "") + v + "°").join(", ")}` : "") +
       (s.iou_all != null ? `\nvs GT：全部髮絲 IoU ${f(s.iou_all)} · 正面 2D IoU ${f(s.iou2d_front)}` : "");
     status("ok");
@@ -233,9 +237,9 @@ async function view(restyle) {
   if (vInflight) { vPending = true; return; }
   vInflight = true; vPending = false;
   try {
-    const r = await api("view", {...params(), restyle: !!restyle});
+    const q = params(), r = await api("view", {...q, restyle: !!restyle});
     gtPrev = r.gt_preview || null;
-    $("prev").src = ($("gt").checked && gtPrev) ? gtPrev : r.preview;
+    pz.show(($("gt").checked && gtPrev) ? gtPrev : r.preview, q.win);
     if (restyle && r.photo) { last = {...last, ...r}; show(); }
   } catch (e) { status(e.message, true); }
   vInflight = false;
@@ -285,7 +289,7 @@ $("tabs").addEventListener("click", e => {
 });
 $("size").oninput = () => $("sizev").textContent = $("size").value;
 $("thr").oninput = () => $("thrv").textContent = (+$("thr").value).toFixed(2);
-$("thr").onchange = () => predict(true);
+$("thr").onchange = $("wisps").onchange = () => predict(true);
 $("tools").addEventListener("click", e => {
   if (!e.target.dataset.tool) return;
   tool = e.target.dataset.tool;
@@ -313,7 +317,7 @@ $("yaw").oninput = () => { $("yawv").textContent = $("yaw").value + "°"; view()
 $("pitch").oninput = () => { $("pitchv").textContent = $("pitch").value + "°"; view(); };
 $("front").onclick = () => { $("yaw").value = 0; $("pitch").value = 0; $("yaw").oninput(); $("pitchv").textContent = "0°"; };
 let drag = null;
-$("prev").addEventListener("pointerdown", e => { drag = [e.clientX, +$("yaw").value]; $("prev").setPointerCapture(e.pointerId); });
+$("prev").addEventListener("pointerdown", e => { if (e.shiftKey || e.button) return; drag = [e.clientX, +$("yaw").value]; $("prev").setPointerCapture(e.pointerId); });
 $("prev").addEventListener("pointermove", e => {
   if (!drag) return;
   let y = drag[1] + Math.round((e.clientX - drag[0]) / 30) * 15;
@@ -350,7 +354,7 @@ $("load").onclick = async () => {
   const spec = $("spec").value.trim(); if (!spec) return;
   status("loading " + spec + " ...（首次載入約數秒）"); document.body.classList.add("busy");
   try {
-    const r = await api("load", {spec, image: $("image").value.trim() || null, run: $("run").value});
+    const r = await api("load", {spec, image: $("image").value.trim() || null, run: $("run").value, wisps: +$("wisps").value});
     loaded = r; last = null; preciseImg = null; undo = [];
     for (const y of Object.keys(masks)) delete masks[y];
     dyaw = 0; dview = null; mask = maskOf(0); mctx = mask.getContext("2d");

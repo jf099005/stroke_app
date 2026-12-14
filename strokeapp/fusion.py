@@ -12,8 +12,13 @@ combine: a = A's region only (B's strokes are not used for the mask; scribble_fu
 both heads' maps merged (weighted = by per-texel visibility evidence), strands = no scalp mask: A's unmarked strands +
 B's marked strands (works without root_uv).
 
-perm (run / drag_run): after the combine / preset, the fused hair is projected into Perm's parameter space and decoded
-at the same roots, all strands or (perm["band"], cm) only those near the A / B seam (strokeapp.perm; r["positions_pre"] = before the projection).
+preset "base(kung)" = the baseline of img2hair_kung_mul2.py with the same mask (strokeapp.kung): the result's strands are
+all new, source = in the mask or not, r["mix"] (N,) = B's share of each strand, r["mask_soft"] its blurred mask.
+
+latent (run / drag_run): after the combine / preset, the strands around the seam become a blend of both hairs in the
+strand VAE's latent space, weighted by the Gaussian-blurred mask (strokeapp.latent); sigma in texels, None = off.
+perm (run / drag_run): after that, the fused hair is projected into Perm's parameter space and decoded
+at the same roots, all strands or (perm["band"], cm) only those near the A / B seam (strokeapp.perm; r["positions_pre"] = before the latent blend / projection).
 """
 from __future__ import annotations
 
@@ -29,7 +34,8 @@ import numpy as np
 WORKSPACE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIBBLE = os.path.join(WORKSPACE, "NCKU_3D_hair_reconstruction", "scribble_fusion")
 COMBINES = ("a", "weighted", "mean", "strands")
-PRESETS = ("none", "guard", "guard_slab1", "comb10_slab1", "comb20_slab1")
+KUNG = "base(kung)"               # the baseline: not a refine of the cut, its own fusion with the same mask (strokeapp.kung)
+PRESETS = ("none", "guard", "guard_slab1", "comb10_slab1", "comb20_slab1", KUNG)
 _FP = None
 _GRID = None
 _GLOCK = threading.Lock()
@@ -43,21 +49,25 @@ TIMING = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 # are only for a preset's very first run.
 STAGE_NAMES = dict(prep="機率貼圖", memb_a="A 髮絲→格點", memb_b="B 髮絲→格點", edges="交叉邊", fm="FM 精修",
                    comb="梳理", render="結果與預覽")
-STAGE_NAMES.update(perm_load="Perm 載入模型", perm_fit="Perm 貼圖擬合", perm_warm="Perm 投影（θ）",
+STAGE_NAMES.update(kung_tex="A、B 潛在貼圖", kung="base(kung) 混合與解碼", latent="Gaussian mask（VAE）", perm_load="Perm 載入模型", perm_fit="Perm 貼圖擬合", perm_warm="Perm 投影（θ）",
                    perm_proj="Perm 投影（θ, β）", perm_dec="Perm 解碼")
-_DEFAULT_S = dict(prep=0.1, memb_a=4.8, memb_b=4.8, edges=2.8, fm=1.4, comb=1.2, render=0.1,
+_DEFAULT_S = dict(prep=0.1, memb_a=4.8, memb_b=4.8, edges=2.8, fm=1.4, comb=1.2, render=0.1, latent=3.0, kung_tex=3.0, kung=5.0,
                   perm_load=12.0, perm_fit=8.0, perm_dec=2.0)
 _PERM_STEP_S = 0.07          # one projection step at opt_strands = 10 k (4060 Ti), for a first estimate
 _DEFAULT_N, _EXP = 40000, 1.75
-_STAGE_EXP = dict(perm_load=0.0, perm_fit=1.0, perm_warm=0.0, perm_proj=0.0, perm_dec=1.0)   # perm: by steps, not N
+_STAGE_EXP = dict(latent=1.0, kung_tex=0.0, kung=0.0, perm_load=0.0, perm_fit=1.0, perm_warm=0.0, perm_proj=0.0, perm_dec=1.0)   # perm: by steps, not N
 _KEEP = 8
 
 
-def _plan(preset, perm=None):
+def _plan(preset, perm=None, latent=None):
     if preset == "none":
         p = ["prep"]
+    elif preset == KUNG:
+        p, latent = ["prep", "kung_tex", "kung"], None
     else:
         p = ["prep", "memb_a", "memb_b", "edges", "fm"] + (["comb"] if preset.startswith("comb") else [])
+    if latent:
+        p += ["latent"]
     if perm is not None:                     # (perm_load, the first time only, is inserted when it begins)
         p += ["perm_fit"] + (["perm_warm"] if perm.get("warmup") else []) + (["perm_proj"] if perm.get("steps") else [])
         p += ["perm_dec"]
@@ -73,10 +83,11 @@ class Progress:
     """sequential stages of one fusion: a stage runs from its begin() to the next begin() / finish() (a stage begun
     again, e.g. the FM of a retention-guard rerun, just goes on); snapshot() gives the current stage, the fraction done
     and the estimated time left (learned durations x strand count, corrected by the time already spent)"""
-    def __init__(self, preset, n_strands=0, perm=None):
-        """perm: the Perm options (strokeapp.perm.DEFAULTS merged) when the fused hair is projected into Perm after"""
+    def __init__(self, preset, n_strands=0, perm=None, latent=None):
+        """perm: the Perm options (strokeapp.perm.DEFAULTS merged) when the fused hair is projected into Perm after;
+        latent: the latent blend's sigma"""
         self.preset, self.n = timing_key(preset, perm), max(int(n_strands), 1)
-        self.plan = _plan(preset, perm)
+        self.plan = _plan(preset, perm, latent)
         self.perm = perm
         self.t0 = time.time()
         self.done = []                       # [(stage, seconds)]
@@ -235,6 +246,9 @@ def _fuse(heads, mask, preset, prog=None):
         r = presets.refine(heads, mask.astype(np.int16), preset, grid, _paths.DATASET, tsai.JOINT_FM_KWARGS)
     finally:
         _PROG = None
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()             # the refine leaves up to ~8 GB cached: Perm (its own process) needs it
     return r["keep"], r["positions"], r["info"], r["mask"]
 
 
@@ -255,15 +269,21 @@ class _Sub:
 
 
 def run(hair_a, prob_a, hair_b, prob_b, combine="a", preset="none", threshold=0.5, max_strands=None, log=print,
-        prog=None, perm=None):
+        prog=None, perm=None, latent=None):
     """max_strands: subsample each head to at most this many strands first (refine presets take ~4 min on 2 x 100 k);
     prog: a Progress (stages begin here; the caller finishes it); perm: None, or options for strokeapp.perm.refine =
-    the fused hair (after the combine / preset) projected into Perm's parameter space and decoded, same roots"""
+    the fused hair (after the combine / preset) projected into Perm's parameter space and decoded, same roots;
+    latent: sigma (texels) of the Gaussian-mask blend in the strand VAE's latent space before that, None = off"""
     t0 = time.time()
     if combine not in COMBINES:
         raise ValueError(f"combine: one of {COMBINES}")
     if preset not in PRESETS:
         raise ValueError(f"preset: one of {PRESETS}")
+    base = preset == KUNG
+    if base:
+        if combine == "strands":
+            raise ValueError("base(kung) blends with a scalp mask: combine = strands has none")
+        max_strands = latent = None                # its strands are resampled from the density; it has its own Gaussian mask
     hairs, probs = [hair_a, hair_b], [np.asarray(prob_a, np.float32), np.asarray(prob_b, np.float32)]
     if max_strands and combine != "strands":      # strands: no refine, no mask
         for i in range(2):
@@ -299,25 +319,34 @@ def run(hair_a, prob_a, hair_b, prob_b, combine="a", preset="none", threshold=0.
             log("fusion: empty mask (nothing of A marked) -> the result is A")
         heads = [dict(positions=h.positions, root_uv=h.root_uv) for h in hairs]
         t1 = time.time()
-        keep, pos, info, mask = _fuse(heads, mask0, preset, prog)    # stage 1 mask0 -> stage 2 (refine) mask
+        keep, pos, info, mask = _fuse(heads, mask0, "none" if base else preset, prog)    # stage 1 mask0 -> stage 2 (refine) mask
         mask = np.asarray(mask, bool) & region
         info = dict(info, ms_fuse=round(1000 * (time.time() - t1)))
     P = np.concatenate([p[k] for p, k in zip(pos, keep)]).astype(np.float32)
     src = np.concatenate([np.full(int(k.sum()), i, np.int8) for i, k in enumerate(keep)])
-    P, P0, perm_info = _perm(P, src, perm, prog, log)
-    if prog is not None:
-        prog.begin("render")
     ruv = None
     if has_uv:
         ruv = np.concatenate([h.root_uv[k] for h, k in zip(hairs, keep)]).astype(np.float32)
         if mask is None:                    # strands: the result's mask = the source of most strands per root texel
             mask = f.combine([f.tex_prob(ruv, src.astype(np.float32))], region, r=0)[0]
-    stats = dict(kept_a=int(keep[0].sum()), kept_b=int(keep[1].sum()), n=int(len(P)), preset=preset,
+    kz = None
+    if base:
+        kz = _kung([lambda _, h=h: _ktexture(h) for h in hairs], mask, prog, log)
+        P, ruv, src = kz["positions"], kz["root_uv"], kz["side"].astype(np.int8)
+    if latent and not has_uv:
+        raise ValueError("Gaussian mask: both hairs need root_uv")
+    P, P0, perm_info, latent_info = _post(P, src, perm, prog, log, latent, src == 1, ruv,
+                                          [(p, h.root_uv) for p, h in zip(pos, hairs)], mask, region)
+    if prog is not None:
+        prog.begin("render")
+    stats = dict(kept_a=int((src == 0).sum()), kept_b=int((src == 1).sum()), n=int(len(P)), preset=preset,
                  mask_frac=(float(mask.sum() / max(region.sum(), 1)) if mask is not None else None),
                  mask0_frac=(float(mask0.sum() / max(region.sum(), 1)) if mask0 is not None else None),
                  ms=round(1000 * (time.time() - t0)))
     if perm_info is not None:
         stats["perm"] = perm_info
+    if latent_info is not None:
+        stats["latent"] = latent_info
     lam = (info or {}).get("fm", {}).get("lam") if isinstance(info, dict) else None
     if lam is not None:
         stats["lam"] = float(lam)
@@ -334,16 +363,54 @@ def run(hair_a, prob_a, hair_b, prob_b, combine="a", preset="none", threshold=0.
             u = uf
         used.append(u)
     return dict(positions=P, positions_pre=P0, source=src, root_uv=ruv, mask=mask, mask0=mask0, maps=maps, soft=soft,
-                region=region, regions=regions, used=used, stats=stats, info=info)
+                region=region, regions=regions, used=used, stats=_kstats(stats, kz), info=info,
+                mix=None if kz is None else kz["weight"], mask_soft=None if kz is None else kz["M"])
 
 
-def _perm(P, source, perm, prog, log):
-    """the Perm post-step: -> (positions, positions before Perm or None, info or None)"""
-    if perm is None or not len(P):
-        return P, None, None
-    from strokeapp import perm as pm
-    P2, info = pm.refine(P, prog=prog, log=log, source=source, **perm)
-    return P2, P, info
+def _ktexture(hair):
+    from strokeapp import kung
+    return kung.texture(hair)
+
+
+def _kung(textures, mask, prog, log):
+    """base(kung) on [base, donor] textures (functions -> (texture, kind)) with mask (1 = donor; a
+    function gets the textures before it): strokeapp.kung.run's
+    result + side (N,) bool: rooted in the mask (which hair a strand counts as: every strand is a blend), info"""
+    from strokeapp import headfix, kung
+    t0 = time.time()
+    if prog is not None:
+        prog.begin("kung_tex")
+    T0, k0 = textures[0]([])
+    T1, k1 = textures[1]([T0])
+    if prog is not None:
+        prog.begin("kung")
+    r = kung.run(T0, T1, mask)
+    rc = np.clip(np.floor(r["root_uv"] * 256).astype(np.int64), 0, 255)
+    r["side"] = np.asarray(mask, bool)[rc[:, 0], rc[:, 1]]
+    m = r["weight"]
+    r["info"] = dict(sigma=kung.SIGMA, textures=[k0, k1], blended=int(((m > 0.01) & (m < 0.99)).sum()), max_weight=float(m.max(initial=0)),
+                     through_head=int((headfix.depth(r["positions"]) > headfix.DEEP).sum()), ms=round(1000 * (time.time() - t0)))
+    log(f"base(kung): {len(m)} strands, textures {k0} / {k1} ({r['info']['ms']} ms)")
+    return r
+
+
+def _kstats(stats, kz):
+    return stats if kz is None else dict(stats, kung=kz["info"])
+
+
+def _post(P, source, perm, prog, log, sigma, side, root_uv, heads, mask, region):
+    """the post-steps: the latent blend (sigma, strokeapp.latent.blend's arguments), then Perm
+    -> (positions, positions before them or None, Perm info or None, latent info or None)"""
+    P0, linfo, pinfo = P, None, None
+    if sigma and len(P):
+        from strokeapp import latent
+        if prog is not None:
+            prog.begin("latent")
+        P, linfo = latent.blend(P, side, root_uv, heads, mask, region, sigma, log=log)
+    if perm is not None and len(P):
+        from strokeapp import perm as pm
+        P, pinfo = pm.refine(P, prog=prog, log=log, source=source, **perm)
+    return P, (None if linfo is None and pinfo is None else P0), pinfo, linfo
 
 
 def _magma(v):
@@ -499,20 +566,23 @@ ORIENTS = ("keep", "scalp")
 
 
 def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", preset="none", max_strands=None,
-             log=print, prog=None, perm=None):
+             log=print, prog=None, perm=None, latent=None):
     """A's region dragged by d (texels, (row, col)) and rotated by deg around its centroid, its strands moved with it;
     B keeps its strands rooted outside the placed region. orient: keep = each strand only translated (root to its new
     scalp point; it keeps its direction, e.g. a braid still hangs down; the rotation turns only the root layout),
     scalp = carried in the local scalp frame (turns with the scalp normal and with the rotation).
     preset: none = cut at the placed region as it is; a fusion_refine preset = refine on head 0 = B, head 1 = the moved
     A strands, mask = the placed region (each head subsampled to max_strands first; prog: a Progress)
-    perm: as run() (after the cut / refine)
+    perm, latent: as run() (after the cut / refine)
     -> the same keys as run(): mask0 = the placed region, mask = after refine (+ src, cen)"""
     if preset not in PRESETS:
         raise ValueError(f"preset: one of {PRESETS}")
     if orient not in ORIENTS:
         raise ValueError(f"orient: one of {ORIENTS}")
     t0 = time.time()
+    base = preset == KUNG
+    if base:
+        preset, latent = "none", None
     if hair_b.root_uv is None:
         raise ValueError("hair B has no root_uv: drag fusion needs scalp coordinates")
     res = 256
@@ -521,29 +591,38 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
     placed = place(src, cen, d, deg, res) & S["valid"]
     # A: strands rooted in the source region -> moved
     ta = np.clip(np.floor(hair_a.root_uv * res).astype(np.int64), 0, res - 1)
-    sel = src[ta[:, 0], ta[:, 1]]
-    u0 = hair_a.root_uv[sel].astype(np.float64) * res - 0.5          # continuous texel coords
     R = _rot(deg)
-    u1 = (u0 - cen) @ R.T + cen + np.asarray(d, np.float64)
-    k1 = np.round(u1).astype(np.int64)
-    inside = (k1 >= 0).all(1) & (k1 < res).all(1)
-    inside[inside] &= S["valid"][k1[inside, 0], k1[inside, 1]]
-    k0 = np.clip(np.round(u0).astype(np.int64), 0, res - 1)
-    P = hair_a.positions[sel].astype(np.float64)
-    F0, F1 = S["frame"][k0[:, 0], k0[:, 1]], S["frame"][np.clip(k1[:, 0], 0, res - 1), np.clip(k1[:, 1], 0, res - 1)]
-    p0, p1 = S["pos"][k0[:, 0], k0[:, 1]], S["pos"][np.clip(k1[:, 0], 0, res - 1), np.clip(k1[:, 1], 0, res - 1)]
-    if orient == "scalp":
-        loc = np.einsum("sji,spj->spi", F0, P - p0[:, None])       # local (row, col, normal) coordinates
-        loc[..., :2] = loc[..., :2] @ R.T                           # the texture rotation, in the tangent plane
-        Pm = p1[:, None] + np.einsum("sij,spj->spi", F1, loc)
-    else:
-        Pm = P + (p1 - p0)[:, None]
-    Pm, ruv_a = Pm[inside].astype(np.float32), ((u1[inside] + 0.5) / res).astype(np.float32)
+
+    def move(sel):
+        """A's strands sel (bool) moved: -> positions, root_uv of those still on the scalp, inside (per selected strand)"""
+        u0 = hair_a.root_uv[sel].astype(np.float64) * res - 0.5          # continuous texel coords
+        u1 = (u0 - cen) @ R.T + cen + np.asarray(d, np.float64)
+        k1 = np.round(u1).astype(np.int64)
+        inside = (k1 >= 0).all(1) & (k1 < res).all(1)
+        inside[inside] &= S["valid"][k1[inside, 0], k1[inside, 1]]
+        k0 = np.clip(np.round(u0).astype(np.int64), 0, res - 1)
+        P = hair_a.positions[sel].astype(np.float64)
+        F0, F1 = S["frame"][k0[:, 0], k0[:, 1]], S["frame"][np.clip(k1[:, 0], 0, res - 1), np.clip(k1[:, 1], 0, res - 1)]
+        p0, p1 = S["pos"][k0[:, 0], k0[:, 1]], S["pos"][np.clip(k1[:, 0], 0, res - 1), np.clip(k1[:, 1], 0, res - 1)]
+        if orient == "scalp":
+            loc = np.einsum("sji,spj->spi", F0, P - p0[:, None])       # local (row, col, normal) coordinates
+            loc[..., :2] = loc[..., :2] @ R.T                           # the texture rotation, in the tangent plane
+            Pm = p1[:, None] + np.einsum("sij,spj->spi", F1, loc)
+        else:
+            Pm = P + (p1 - p0)[:, None]
+        return Pm[inside].astype(np.float32), ((u1[inside] + 0.5) / res).astype(np.float32), inside
+
+    sel = src[ta[:, 0], ta[:, 1]]
+    Pm, ruv_a, inside = move(sel)
     idx_a = np.flatnonzero(sel)[inside]                             # moved strands -> A's strand index
     reg_b = region_of(hair_b.root_uv)
     region = reg_b | placed
     tb = np.clip(np.floor(hair_b.root_uv * res).astype(np.int64), 0, res - 1)
     info, mask = {}, placed
+    heads_l = [(Pm, ruv_a), (hair_b.positions, hair_b.root_uv)]         # both hairs before the cut, for the latent blend
+    if latent:                          # + A's strands around its region (as far as the blur reaches), moved along
+        ring = cv2.dilate(src.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=int(2 * latent) + 2) > 0
+        Pr, ruv_r, _ = move((ring & ~src)[ta[:, 0], ta[:, 1]])
     if prog is not None:
         prog.set_n(len(Pm) + len(hair_b.positions))
         prog.begin("prep")
@@ -569,6 +648,7 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
         t1 = time.time()
         keep, pos_r, info, mask = _fuse(heads, placed, preset, prog)
         mask = np.asarray(mask, bool) & region
+        heads_l = [(np.asarray(pos_r[1]), ruv_a[ha_idx]), (np.asarray(pos_r[0]), hb.root_uv)]
         info = dict(info, ms_fuse=round(1000 * (time.time() - t1)))
         keep_bs, keep_as = np.asarray(keep[0], bool), np.asarray(keep[1], bool)
         Pb, ruv_b = np.asarray(pos_r[0])[keep_bs], hb.root_uv[keep_bs]
@@ -583,19 +663,36 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
             used_b = ~keep_bs
     pos = np.concatenate([np.asarray(Pm, np.float32), np.asarray(Pb, np.float32)])
     source = np.concatenate([np.zeros(len(Pm), np.int8), np.ones(len(Pb), np.int8)])
-    pos, pos0, perm_info = _perm(pos, source, perm, prog, log)
+    ruv = np.concatenate([np.asarray(ruv_a, np.float32), np.asarray(ruv_b, np.float32)])
+    kz = None
+    if base:                            # the whole hair A moved along = its donor texture (not moved: A's own texture)
+        def moved(before):
+            if not np.any(d) and not deg:
+                return _ktexture(hair_a)
+            from strokeapp import kung
+            Pk, uvk, _ = move(np.ones(len(hair_a.positions), bool))
+            # (the hairline alignment takes the union of both densities: A's own hairline, moved, would put roots on
+            # B's face / neck -> A's density only in B's hair and the placed region)
+            return kung.clip_density(kung.encode(Pk, uvk), before[0], placed), "encoded"
+        preset = KUNG
+        kz = _kung([lambda _: _ktexture(hair_b), moved], placed, prog, log)
+        pos, ruv, source = kz["positions"], kz["root_uv"], (~kz["side"]).astype(np.int8)
+    if latent:                                                            # the region's own strands last: they win a texel
+        heads_l[0] = tuple(np.concatenate([r, x]).astype(np.float32) for r, x in zip((Pr, ruv_r), heads_l[0]))
+    pos, pos0, perm_info, latent_info = _post(pos, source, perm, prog, log, latent, source == 0, ruv, heads_l[::-1], mask, region)
     if prog is not None:
         prog.begin("render")
-    ruv = np.concatenate([np.asarray(ruv_a, np.float32), np.asarray(ruv_b, np.float32)])
     used_a = np.zeros(len(hair_a.positions), bool)
     used_a[idx_a[kept_a]] = True
-    stats = dict(kept_a=int(len(Pm)), kept_b=int(len(Pb)), n=int(len(pos)), moved_out=int((~inside).sum()),
+    stats = dict(kept_a=int((source == 0).sum()), kept_b=int((source == 1).sum()), n=int(len(pos)), moved_out=int((~inside).sum()),
                  mask0_frac=float((placed & reg_b).sum() / max(reg_b.sum(), 1)),
                  mask_frac=float((mask & reg_b).sum() / max(reg_b.sum(), 1)), src_px=int(src.sum()),
                  placed_px=int(placed.sum()), d=[float(x) for x in d], deg=float(deg), orient=orient, preset=preset,
                  ms=round(1000 * (time.time() - t0)))
     if perm_info is not None:
         stats["perm"] = perm_info
+    if latent_info is not None:
+        stats["latent"] = latent_info
     lam = info.get("fm", {}).get("lam") if isinstance(info.get("fm"), dict) else None
     if lam is not None:
         stats["lam"] = float(lam)
@@ -603,4 +700,5 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
         f"({stats['ms']} ms)")
     return dict(positions=pos, positions_pre=pos0, source=source, root_uv=ruv, mask=mask, mask0=placed, maps=None, soft=None,
                 region=region, regions=[region_of(hair_a.root_uv) | placed, reg_b],
-                used=[used_a, used_b], stats=stats, info=info, src=src, cen=cen)
+                used=[used_a, used_b], stats=_kstats(stats, kz), info=info, src=src, cen=cen,
+                mix=None if kz is None else 1 - kz["weight"], mask_soft=None if kz is None else kz["M"])

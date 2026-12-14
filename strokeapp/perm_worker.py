@@ -14,7 +14,7 @@ loaded, {"stage", "step", "of"} while working, then {"done": true, "info": {...}
 
 Steps (options in brackets):
 1. strands -> 256 x 256 texture of 64 PCA strand coefficients (Perm's strand codec): each texel starts as the
-   coefficients of the strand with the nearest root in the scalp uv (texels farther than 0.01 left 0), then the texture
+   coefficients of the strand with the nearest root in the scalp uv (texels farther than 0.01: a strand of zero length), then the texture
    is optimized [fit_iters] so the strands sampled from it (nearest, at the real roots) match: position L1 + direction
    + curvature (StrandGeometricLoss), as preprocess.fit_neural_textures.
 2. projection (projector.py): theta (guide StyleGAN2 W+) alone from its mean [warmup] steps, then theta and beta (residual
@@ -140,7 +140,8 @@ def job(torch, model, req):
         dist[i:i + ch], idx[i:i + ch] = torch.cdist(uv[i:i + ch], coords).min(1)
     mask = dist <= DIST_THRESHOLD
     with torch.no_grad():
-        init = codec.encode(rel[idx]) * mask[:, None]
+        bald = codec.encode(torch.zeros_like(rel[:1]))       # decodes to a strand of zero length (0 would be the mean strand)
+        init = torch.where(mask[:, None], codec.encode(rel[idx]), bald)
     tex = init.reshape(1, R, R, -1).permute(0, 3, 2, 1).contiguous()                             # (1, C, H, W)
     tex = torch.nn.Parameter(tex)
     opt = torch.optim.Adam([tex], lr=float(req.get("fit_lr", 0.001)))

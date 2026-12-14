@@ -1,6 +1,6 @@
 // One hair panel of the fusion pages (served at /slot.js): load a hair, circle a region on it from any view, the
 // stroke model marks the strands (POST /api/fusion_predict). Needs the page's globals $, api, status, fmtYaw, wrapYaw,
-// fillSpecList, viewRuns, #run, #thr and the panel <template id="tpl"> (fusion.html / drag.html).
+// fillSpecList, viewRuns, #run, #thr, #wisps and the panel <template id="tpl"> (fusion.html / drag.html).
 class Slot {
   constructor(slot, title, tint, hooks = {}) {
     this.slot = slot; this.tintColor = tint;
@@ -124,10 +124,11 @@ class Slot {
     if (have) return;
     status(`載入 ${this.L} 視角 ${fmtYaw(y)} ...（每個角度第一次約 1.5 s）`);
     try {
-      const r = await api("fusion_draw_view", {slot: this.slot, draw_yaw: y});
+      const tab = this.hooks.tab && this.hooks.tab();          // the result tab whose used strands are shown
+      const r = await api("fusion_draw_view", {slot: this.slot, draw_yaw: y, tab});
       if (y) this.dviews[y] = {img: r.img, src: r.src};
       if (r.labels) this.imgs.labels[y] = r.labels;
-      if (r.used) this.imgs.used[y] = r.used;
+      if (r.used && tab === (this.hooks.tab && this.hooks.tab())) this.imgs.used[y] = r.used;
       if (this.dyaw === y) { this.show(); this.viewInfo(); status(`${this.L} 視角 ${fmtYaw(y)}`); }
     } catch (e) { status(e.message, true); }
   }
@@ -215,7 +216,7 @@ class Slot {
       const strokes = {};
       for (const y of this.drawnViews()) strokes[y] = this.masks[y].toDataURL("image/png");
       if (!Object.keys(strokes).length) strokes[0] = this.masks[0].toDataURL("image/png");
-      const r = await api("fusion_predict", {slot: this.slot, strokes, draw_yaw: this.dyaw, threshold: +$("thr").value});
+      const r = await api("fusion_predict", {slot: this.slot, strokes, draw_yaw: this.dyaw, threshold: +$("thr").value, wisps: +$("wisps").value});
       this.imgs.labels = {0: r.labels};
       if (r.draw_yaw) this.imgs.labels[r.draw_yaw] = r.labels_view;
       this.imgs.used = {}; this.hasStroke = !r.stats.empty;
@@ -223,7 +224,7 @@ class Slot {
       this.show();
       const vs = r.stats.views || [];
       this.statsEl.textContent = r.stats.empty ? "（無筆畫）" :
-        `選到髮絲 ${(100 * r.stats.pred_frac).toFixed(1)} % · net ${r.stats.ms_net} ms` +
+        `選到髮絲 ${(100 * r.stats.pred_frac).toFixed(1)} % · net ${r.stats.ms_net} ms` + wispText(r.stats.wisps) +
         (vs.length > 1 || (vs.length && vs[0] !== 0) ? ` · 筆畫視角 ${vs.map(fmtYaw).join(", ")}` : "");
       if (this.dyaw !== r.draw_yaw) this.setView(this.dyaw);      // view changed meanwhile: its labels
       status("ok");

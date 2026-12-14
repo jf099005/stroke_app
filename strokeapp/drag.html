@@ -57,11 +57,15 @@
   <b>拖曳融合</b><a href="/fusion">← 圈選融合</a><a href="/">單一髮型挑染</a>
   <label>模型</label><select id="run"></select>
   門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span>
-  <label title="fusion_refine preset；none 以外要按「融合」才跑（每頭 2 萬髮絲約 15 s）">精修</label><select id="preset"></select>
+  <label title="把整頭髮絲依形狀與位置分成一撮一撮（wisp；Strands2Cards 的方法：髮根 + PCA 16 維，k-means），最後的選取以撮為單位：一撮中過半的髮絲被模型選到就整撮選取，否則整撮不選。撮數越多、每撮越細">Wisp 投票</label><select id="wisps">
+    <option value="0">不使用</option><option value="300" selected>300 撮</option><option value="500">500 撮</option><option value="1000">1000 撮</option><option value="2000">2000 撮</option><option value="4000">4000 撮</option></select>
+  <label title="fusion_refine preset；none 以外要按「融合」才跑（每頭 2 萬髮絲約 15 s）；base(kung) = 對照組：學姐論文的方法（img2hair_kung_mul2.py），用同一張 mask 在潛在貼圖上高斯混合後重新取樣、解碼全部髮絲">精修</label><select id="preset"></select>
   <label>精修髮絲上限</label><select id="maxs"><option value="20000">每頭 2 萬</option><option value="40000">每頭 4 萬</option><option value="0">全部（慢）</option></select>
+  <label title="後處理：用髮絲 VAE 的 encoder 把 A、B 投影到 latent 頭皮貼圖，以高斯模糊的融合 mask 混合 (1−M)·A + M·B，再用 decoder 解回 3D（同 NCKU_3D_hair_reconstruction/inference/img2hair_kung_mul2.py）。只改接縫兩側 2σ 內的髮絲，髮根不變；在精修之後、Perm 之前">Gaussian mask</label><select id="latent" title="σ = mask 模糊的程度（256 頭皮貼圖的格數）；越大過渡帶越寬">
+    <option value="">不套用</option><option value="3">σ 3</option><option value="6">σ 6</option><option value="9">σ 9（原程式）</option><option value="15">σ 15</option></select>
   <label title="把融合（含精修）後的頭髮投影進 Perm 參數空間（θ 導引髮絲 + β 細節）再解碼（../perm，論文的擬合方式：貼圖擬合 → 只最佳化 θ → θ、β 一起）。髮根不變；捲髮會被撫平。只在按「融合」時跑">Perm</label><select id="perm">
     <option value="">不投影</option><option value="200/800">投影 200 + 800 步（~1.5 分）</option>
-    <option value="300/2700">投影 300 + 2700 步（~4 分）</option><option value="1000/9000">論文設定 1000 + 9000 步（~12 分）</option></select>
+    <option value="300/2700">投影 300 + 2700 步（~4 分）</option><option value="1000/4000">論文設定 1000 + 4000 步（~6 分）</option><option value="1000/9000">repo 設定 1000 + 9000 步（~12 分）</option></select>
   <select id="pband" disabled title="Perm 的結果用在哪些髮絲：接縫 N cm = 髮根離 A / B 交界 N / 2 cm 內完全用 Perm，到 N cm 漸變回原髮絲，更遠的不動（保留捲髮、辮子）。只換範圍時沿用上一次投影，不必重算">
     <option value="1.5">接縫 1.5 cm</option><option value="3" selected>接縫 3 cm</option><option value="6">接縫 6 cm</option><option value="0">全部髮絲</option></select>
   <label><input id="auto" type="checkbox" checked> 放開後自動融合</label>
@@ -104,22 +108,30 @@
   </section>
 
   <section class="panel">
-    <h3>融合結果（拖曳旋轉）<span class="grow"></span>
-      <span class="tabs" id="show"><button data-s="hair" class="on">髮型</button><button data-s="pre" id="show_pre" hidden title="Perm 投影前（放置 / 精修的結果）">Perm 前</button><button data-s="scalp" title="B 的頭皮：A 放置區域（A 色）/ B 保留（B 色）">頭皮 mask</button></span>
+    <h3><span title="拖曳旋轉、滾輪放大、Shift + 拖曳平移">融合結果</span><span class="grow"></span>
+      <span class="tabs" id="show"><button data-s="hair" class="on">髮型</button><button data-s="pre" id="show_pre" hidden title="Gaussian mask / Perm 之前（放置 / 精修的結果）">後處理前</button><button data-s="scalp" title="B 的頭皮：A 放置區域（A 色）/ B 保留（B 色）">頭皮 mask</button><button data-s="a" disabled title="單獨看載入的髮型 A（原樣，未融合）">只看 A</button><button data-s="b" disabled title="單獨看載入的髮型 B（原樣，未融合）">只看 B</button></span>
       <select id="scalp" title="頭皮 mask" style="display:none"><option value="mask">最終 mask（精修後）</option><option value="mask0">放置區域（精修前）</option></select></h3>
+    <div id="rtabs"></div>
     <div id="fbadge">尚未融合：先顯示 B 的頭皮與髮根區（在 A 圈選後才有結果）</div>
     <div class="stage"><img id="prev" alt="" draggable="false"></div>
     <div class="tools">
       yaw <input id="yaw" type="range" min="-180" max="180" step="15" value="0" style="width:140px"><span id="yawv">0°</span>
-      pitch <input id="pitch" type="range" min="-30" max="30" step="15" value="0"><span id="pitchv">0°</span>
+      pitch <input id="pitch" type="range" min="-30" max="75" step="15" value="0"><span id="pitchv">0°</span>
       <button id="front">正面</button>
     </div>
     <div class="tools">
-      顏色 <select id="colors"><option value="photo">各自照片的髮色</option><option value="source">標示來源（A / B 色）</option></select>
+      顏色 <select id="colors"><option value="photo">各自照片的髮色</option><option value="uniform">統一髮色</option><option value="source">標示來源（A / B 色）</option></select>
+      <select id="uni" hidden title="整頭用同一個髮色，看合併後當成一般髮型是否自然"><option value="a">A 的髮色</option><option value="b">B 的髮色</option></select>
       <button id="save">儲存</button>
     </div>
     <div class="stats" id="fstats"></div>
   </section>
+
+  <section class="panel" id="permhead" hidden></section>
+
+  <section class="panel" id="seam"></section>
+
+  <section class="panel" id="flow"></section>
 </main>
 <div id="log"></div>
 
@@ -148,6 +160,7 @@
 <script>window.onerror = (m, src, l) => { const e = document.getElementById("status"); if (e) { e.textContent = `JS error: ${m} (${(src || "").split("/").pop()}:${l})`; e.className = "err"; } };</script>
 <script src="/picker.js"></script>
 <script src="/slot.js"></script>
+<script src="/preview.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 function status(t, err) { $("status").textContent = t; $("status").className = err ? "err" : ""; }
@@ -178,8 +191,8 @@ const hexRgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
 
 // ---------------------------------------------------------------- A (circle a region) / B (base, no strokes)
 const A = new Slot("da", "A：提供區域（圈選後拖到 B 的頭皮上）", "#4da3ff", {
-  label: "A", panel: "panel_a", fused: () => fused,
-  loaded() { refreshSource(); }, predicted() { refreshSource().then(() => { run(); }); },
+  label: "A", panel: "panel_a", fused: () => fused, tab: () => rt.cur.id,
+  loaded() { for (const t of rt.tabs) { t.used = {}; t.bstats = ""; } refreshSource(); soloButtons(); if (solo()) view(); }, predicted() { refreshSource().then(() => { run(); }); },
 });
 let Bloaded = null, Bused = null, bview = "img";
 function showB() { $("bimg").src = (bview === "used" && Bused) || (Bloaded && Bloaded.img) || ""; }
@@ -188,12 +201,12 @@ async function loadB() {
   status(`loading B: ${spec} ...（首次載入約數秒）`);
   try {
     const r = await api("fusion_load", {slot: "db", spec, image: $("bimage").value.trim() || null, run: $("run").value});
-    Bloaded = r; Bused = null; showB();
+    Bloaded = r; Bused = null; for (const t of rt.tabs) { t.used = {}; t.bstats = ""; } showB();
     $("bname").textContent = `${r.name} · ${r.n_strands} strands`;
     $("bstats").textContent = r.root_uv ? "" : "⚠ 無 root_uv：不能拖曳融合";
     api("fusion_list").then(fillSpecList).catch(() => {});
     status(`loaded B: ${r.name}`);
-    if (!fused) view();
+    soloButtons(); if (!fused || solo()) view();
     await refreshSource(); run();
   } catch (e) { status(e.message, true); }
 }
@@ -333,69 +346,98 @@ $("smode").addEventListener("click", e => {
 $("hyaw").oninput = () => { $("hyawv").textContent = fmtYaw(+$("hyaw").value); setHead(); };
 $("hpitch").oninput = () => { $("hpitchv").textContent = $("hpitch").value + "°"; setHead(); };
 for (const b of $("hquick").children) b.onclick = () => { $("hyaw").value = b.dataset.y; $("hyaw").oninput(); };
-for (const id of ["col_a", "col_b"]) $(id).addEventListener("input", () => { paint(); if (!fused || ($("colors").value === "source" || showMode === "scalp")) view(); });
+for (const id of ["col_a", "col_b"]) $(id).addEventListener("input", () => { paint(); if ((!fused && !solo()) || ($("colors").value === "source" || showMode === "scalp")) view(); });
 
 // ---------------------------------------------------------------- fusion (one in flight, latest wins)
-let pendingManual = false, showMode = "hair", inflight = false, pendingRun = false, vInflight = false, vPending = false, shown = null, runGen = 0;
+let pendingManual = false, showMode = "hair", inflight = null, pendingRun = null, vInflight = false, vPending = false, shown = null, runGen = 0;
 function params() {
-  return {yaw: +$("yaw").value, pitch: +$("pitch").value, colors: $("colors").value, col_a: $("col_a").value,
-          col_b: $("col_b").value, show: showMode, scalp: $("scalp").value};
+  return {tab: rt.cur.id, yaw: +$("yaw").value, pitch: +$("pitch").value, colors: $("colors").value, col_a: $("col_a").value,
+          col_b: $("col_b").value, show: showMode, scalp: $("scalp").value, uni: $("uni").value, ...pz.params()};
 }
-const refineArgs = () => { const preset = $("preset").value; return {preset, max_strands: preset === "none" ? 0 : +$("maxs").value, perm: $("perm").value, perm_band: $("perm").value ? $("pband").value : ""}; };
+const refineArgs = () => { const preset = $("preset").value; return {preset, max_strands: preset === "none" ? 0 : +$("maxs").value, latent: isKung() ? "" : $("latent").value, perm: $("perm").value, perm_band: $("perm").value ? $("pband").value : ""}; };
 const placeKey = () => JSON.stringify([place.d, place.deg, $("orient").value, refineArgs(), runGen]);
 const autoOk = () => $("auto").checked && $("preset").value === "none" && !$("perm").value;   // refine presets / Perm are slow: only on the button
+// the result panel can also show one of the loaded hairstyles alone (as loaded, not fused); works before any fusion
+const solo = () => showMode === "a" || showMode === "b";
+function soloBadge(busy) {
+  const b = $("fbadge"); b.className = busy ? "run" : "";
+  b.innerHTML = `<b>單獨檢視髮型 ${showMode.toUpperCase()}</b>（載入時的原樣，不是融合結果）` +
+    (busy ? "<br><b>⏳ 融合中</b>" : shown ? `<br>${hms(shown.at)} 的融合結果在「髮型」` : "");
+}
+function soloButtons() { for (const [k, r] of [["a", A.loaded], ["b", Bloaded]]) $("show").querySelector(`[data-s=${k}]`).disabled = !r; flow.loaded(!!A.loaded, !!Bloaded); }
 function updateBadge() {
+  const busy = inflight && inflight === rt.cur;
+  if (solo()) return soloBadge(busy);
   const b = $("fbadge");
-  if (!shown) { b.className = ""; b.textContent = inflight ? "融合中 ..." : "尚未融合：先顯示 B 的頭皮與髮根區（在 A 圈選後才有結果）"; return; }
+  if (!shown) { b.className = ""; b.textContent = busy ? "融合中 ..." : "尚未融合：先顯示 B 的頭皮與髮根區（在 A 圈選後才有結果）"; return; }
   const stale = shown.key !== placeKey();
-  b.className = inflight ? "run" : stale ? "stale" : "ok";
-  b.innerHTML = (inflight ? "<b>⏳ 融合中</b> · " : stale ? "<b>⚠ 位置 / 圈選 / 設定已改</b>" +
+  b.className = busy ? "run" : stale ? "stale" : "ok";
+  b.innerHTML = (busy ? "<b>⏳ 融合中</b> · " : stale ? "<b>⚠ 位置 / 圈選 / 設定已改</b>" +
                  (!autoOk() ? "（按「融合」更新）" : "") + " · " : "<b>✓</b> ") +
-    `顯示 ${hms(shown.at)} 的結果（平移 ${shown.d.join(", ")} · 旋轉 ${shown.deg}° · 精修 ${shown.preset}` + (shown.perm ? ` · Perm ${shown.perm}（${shown.band}）` : "") +
+    `顯示 ${hms(shown.at)} 的結果（平移 ${shown.d.join(", ")} · 旋轉 ${shown.deg}° · 精修 ${shown.preset}` + (shown.latent ? ` · Gaussian mask σ ${shown.latent}` : "") + (shown.perm ? ` · Perm ${shown.perm}（${shown.band}）` : "") +
     (shown.sec != null ? ` · ${shown.sec < 60 ? shown.sec.toFixed(1) + " s" : fmtSec(shown.sec)}` : "") + "）";
 }
 async function run(manual) {
   if (!manual && !autoOk()) return;
   if (!A.loaded || !Bloaded || !A.hasStroke || !srcPx) { if (manual) status("先載入 A、B，並在 A 上圈選", true); return; }
-  if (inflight) { pendingRun = true; pendingManual = pendingManual || !!manual; return; }
-  inflight = true; pendingRun = false; updateBadge(); $("fuse").disabled = true;
+  if (inflight) { pendingRun = rt.cur; pendingManual = pendingManual || !!manual; return; }
+  const t = inflight = rt.cur;                                // the result goes to the tab it was started in
+  t.busy = true; pendingRun = null; rt.render(); updateBadge(); $("fuse").disabled = true;
   const key = placeKey(), d = place.d.slice(), deg = place.deg, orient = $("orient").value, ra = refineArgs(), band = $("pband").selectedOptions[0].textContent;
   status(ra.preset === "none" && !ra.perm ? "fusing ..." :
          "fusing" + (ra.preset !== "none" ? ` + 精修 ${ra.preset}` : "") + (ra.perm ? ` + Perm ${ra.perm}` : "") + " ...（數十秒到數分鐘）");
   const poll = progressPoll();
   try {
-    const t0 = performance.now();
-    const r = await api("drag_run", {...params(), ...ra, d, deg, orient, draw_yaws: {a: A.dyaw}}).finally(poll.stop);
-    fused = true; shown = {key, d, deg, preset: ra.preset, perm: ra.perm, band, at: new Date(), sec: (performance.now() - t0) / 1000};
-    $("prev").src = r.preview;
-    A.imgs.used = {[A.dyaw]: r.used_a}; A.show(); Bused = r.used_b; showB();
+    const t0 = performance.now(), la = A.loaded, lb = Bloaded, ya = A.dyaw;
+    const q = params(), r = await api("drag_run", {...q, ...ra, d, deg, orient, draw_yaws: {a: ya}}).finally(poll.stop);
     const s = r.stats;
-    $("fstats").textContent = `A ${s.kept_a}（移過來）+ B ${s.kept_b} = ${s.n} strands` +
+    t.fused = true; t.perm = !!s.perm; t.post = !!(s.perm || s.latent); t.hairs = `A ${la.name}\nB ${lb.name}`;
+    t.shown = {key, d, deg, orient, preset: ra.preset, latent: ra.latent, perm: ra.perm, band, at: new Date(), sec: (performance.now() - t0) / 1000};
+    t.used = A.loaded === la && Bloaded === lb ? {a: {[ya]: r.used_a}, b: r.used_b} : {};
+    t.stats = `A ${s.kept_a}（移過來）+ B ${s.kept_b} = ${s.n} strands` +
       (s.moved_out ? ` · ${s.moved_out} 根 A 髮絲移出頭皮（略過）` : "") +
       `\nB 被蓋掉 ${(100 * s.mask0_frac).toFixed(1)} % 的髮根區` +
-      (s.preset !== "none" ? ` → 精修後 ${(100 * s.mask_frac).toFixed(1)} %` : "") + (s.lam != null ? ` · λ ${s.lam.toFixed(1)}` : "") +
+      (s.preset !== "none" && !s.kung ? ` → 精修後 ${(100 * s.mask_frac).toFixed(1)} %` : "") + (s.lam != null ? ` · λ ${s.lam.toFixed(1)}` : "") +
       ` · ${s.ms} ms（來回 ${Math.round(performance.now() - t0)} ms）` +
+      kungText(s.kung) +
+      (s.latent ? !s.latent.n_changed ? "\nGaussian mask：沒有接縫，未改動" : `\nGaussian mask σ ${s.latent.sigma}：改動 ${s.latent.n_changed} / ${s.latent.n} 根 · 穿過頭的髮絲 ${s.latent.through_head.join(" → ")} 根 · ${(s.latent.ms / 1000).toFixed(1)} s` : "") +
       (s.perm ? !s.perm.n_changed ? "\nPerm：沒有接縫（只有一個來源），未改動" : `\nPerm：貼圖擬合誤差 ${s.perm.fit_pos_err_cm.toFixed(2)} cm · 投影後對輸入 ${s.perm.proj_pos_err_cm.toFixed(2)} cm · ${s.perm.cached ? "沿用上一次投影" : (s.perm.ms / 1000).toFixed(1) + " s"}` +
-        `\nPerm 改動 ${s.perm.n_changed} / ${s.perm.n} 根` + (s.perm.seam_diff_cm ? ` · 接縫兩側髮絲差異 ${s.perm.seam_diff_cm.map(x => x.toFixed(2)).join(" → ")} cm` : "") : "");
-    $("show_pre").hidden = !s.perm;
-    if (!s.perm && showMode === "pre") $("show").children[0].click();
-    $("bstats").textContent = `保留 ${s.kept_b} 根，移除 ${Bloaded.n_strands - s.kept_b} 根`;
-    status(`融合完成（精修 ${ra.preset}）`);
+        `\nPerm 改動 ${s.perm.n_changed} / ${s.perm.n} 根` + (s.perm.through_head ? ` · 穿過頭的髮絲 ${s.perm.through_head.join(" → ")} 根` : "") + (s.perm.seam_diff_cm ? ` · 接縫兩側髮絲差異 ${s.perm.seam_diff_cm.map(x => x.toFixed(2)).join(" → ")} cm` : "") : "");
+    t.bstats = `保留 ${s.kept_b} 根，移除 ${lb.n_strands - s.kept_b} 根`;
+    if (!rt.has(t)) rt.drop(t);                                // its tab was closed meanwhile
+    else if (t === rt.cur) {
+      pz.show(r.preview, q.win); enterTab(t, true);
+      if (JSON.stringify(q) !== JSON.stringify(params())) view();       // turned / zoomed meanwhile
+    }
+    status(`融合完成（分頁 ${t.n}，精修 ${ra.preset}）`);
   } catch (e) { status(e.message, true); }
-  inflight = false; $("fuse").disabled = false; updateBadge();
-  if (pendingRun) { const m = pendingManual; pendingManual = false; run(m); }
+  inflight = null; t.busy = false; rt.render(); $("fuse").disabled = false; updateBadge();
+  if (pendingRun && pendingRun === rt.cur) { const m = pendingManual; pendingManual = false; run(m); } else pendingManual = false;
+}
+// show a result tab: fresh = its fusion just finished (the preview came with it)
+function enterTab(t, fresh) {
+  fused = t.fused; shown = t.shown || null;
+  $("fstats").textContent = t.stats || ""; if (Bloaded && Bloaded.root_uv) $("bstats").textContent = t.bstats || "";
+  $("show_pre").hidden = !t.post;
+  if (!t.post && showMode === "pre") $("show").querySelector("[data-s=hair]").click();
+  A.imgs.used = t.used.a = t.used.a || {}; Bused = t.used.b || null; showB();
+  if (A.loaded) { if (fresh || !t.fused) A.show(); else A.setView(A.dyaw); }            // fetches the used strands if missing
+  seam.fused(t.fused); flow.fused(t.fused); ph.fused(t.perm); updateBadge();
+  if (!fresh) view();
 }
 async function view() {
+  ph.refresh();
   if (vInflight) { vPending = true; return; }      // before the first fusion: the bald heads with the root regions
   vInflight = true; vPending = false;
   const f = fused;
-  try { const r = await api("drag_view", {...params(), fused: f}); if (f === fused) $("prev").src = r.preview; } catch (e) { status(e.message, true); }
+  try { const q = params(), r = await api("drag_view", {...q, fused: f}); if (f === fused && q.tab === rt.cur.id) pz.show(r.preview, q.win); } catch (e) { status(e.message, true); }
   vInflight = false;
   if (vPending) view();
 }
 $("fuse").onclick = () => run(true);
-$("preset").onchange = () => { $("maxs").disabled = $("preset").value === "none"; updateBadge(); run(); };
+$("preset").onchange = () => { syncPreset(); updateBadge(); run(); };
 $("maxs").onchange = $("pband").onchange = () => updateBadge();
+$("latent").onchange = () => $("perm").onchange();
 $("perm").onchange = () => { $("pband").disabled = !$("perm").value; updateBadge(); };
 $("scalp").onchange = () => view();
 // progress of the running fusion (GET /api/fusion_progress every 0.5 s while drag_run is in flight; shown after 0.4 s)
@@ -420,24 +462,54 @@ function progressPoll() {
 }
 $("orient").onchange = () => { updateBadge(); run(); };
 $("thr").oninput = () => $("thrv").textContent = (+$("thr").value).toFixed(2);
-$("thr").onchange = () => A.predict();
-$("colors").onchange = () => view();
+$("thr").onchange = $("wisps").onchange = () => A.predict();
+// zoom of the preview and the close-ups of the junction (preview.js)
+const pz = new PrevZoom($("prev"), {view: () => view(), two: () => false});
+const ph = new PermHeadPanel($("permhead"), {name: "drag_view", params: params, pz, view: () => view()});
+const seam = new SeamPanel($("seam"), {name: "drag_seam", params: params, jump(c) {
+  if (showMode === "scalp" || solo()) $("show").querySelector("[data-s=hair]").click();
+  $("yaw").value = c.yaw; $("yawv").textContent = c.yaw + "°"; $("pitch").value = c.pitch; $("pitchv").textContent = c.pitch + "°";
+  pz.set(c.win);
+}});
+const flow = new FlowPanel($("flow"), {name: "drag_flow", params: params});
+const CTL = ["preset", "maxs", "latent", "perm", "pband", "orient"];       // the settings a result tab remembers (+ the placement)
+const rt = new ResultTabs($("rtabs"), {page: "drag", enter: t => enterTab(t),
+  read: () => ({...Object.fromEntries(CTL.map(k => [k, $(k).value])), d: place.d.slice(), deg: place.deg}),
+  write(c) {
+    for (const k of CTL) $(k).value = c[k];
+    $("pband").disabled = !c.perm; syncPreset();
+    place.d = c.d.slice(); setDeg(c.deg);
+  },
+  label(t) {
+    const c = t.shown, p = [`移 ${c.d.join(",")}`];
+    if (c.deg) p.push(`轉 ${c.deg}°`);
+    if (c.orient !== "keep") p.push("隨頭皮");
+    if (c.preset !== "none") p.push(c.preset);
+    if (c.latent) p.push("σ " + c.latent);
+    if (c.perm) p.push(`Perm ${c.perm} ${c.band}`);
+    return p.join(" · ");
+  },
+  tip: t => `${hms(t.shown.at)} 完成\n${t.hairs}\n平移 ${t.shown.d.join(", ")} · 旋轉 ${t.shown.deg}° · 精修 ${t.shown.preset}` + (t.shown.latent ? ` · Gaussian mask σ ${t.shown.latent}` : "") + (t.shown.perm ? ` · Perm ${t.shown.perm}（${t.shown.band}）` : "")});
+for (const id of ["colors", "uni"]) $(id).onchange = () => { $("uni").hidden = $("colors").value !== "uniform"; view(); seam.refresh(); };
+for (const id of ["col_a", "col_b"]) $(id).addEventListener("change", () => { seam.refresh(); flow.refresh(); });
 $("show").addEventListener("click", e => {
   if (!e.target.dataset.s) return; showMode = e.target.dataset.s;
   for (const b of $("show").children) b.classList.toggle("on", b === e.target);
-  $("scalp").style.display = showMode === "scalp" ? "" : "none"; view();
+  $("scalp").style.display = showMode === "scalp" ? "" : "none"; view(); updateBadge(); if (showMode === "hair" || showMode === "pre") { seam.refresh(); flow.refresh(); }   // before / after Perm
 });
 $("yaw").oninput = () => { $("yawv").textContent = $("yaw").value + "°"; view(); };
 $("pitch").oninput = () => { $("pitchv").textContent = $("pitch").value + "°"; view(); };
 $("front").onclick = () => { $("yaw").value = 0; $("pitch").value = 0; $("yawv").textContent = "0°"; $("pitchv").textContent = "0°"; view(); };
 let drag = null;
-$("prev").addEventListener("pointerdown", e => { drag = [e.clientX, +$("yaw").value]; $("prev").setPointerCapture(e.pointerId); });
-$("prev").addEventListener("pointermove", e => {
+for (const im of [$("prev"), ph.img]) {       // turning on either image
+im.addEventListener("pointerdown", e => { if (e.shiftKey || e.button) return; drag = [e.clientX, +$("yaw").value]; im.setPointerCapture(e.pointerId); });
+im.addEventListener("pointermove", e => {
   if (!drag) return;
   const y = wrapYaw(drag[1] + Math.round((e.clientX - drag[0]) / 30) * 15);
   if (y != +$("yaw").value) { $("yaw").value = y; $("yaw").oninput(); }
 });
-$("prev").addEventListener("pointerup", () => drag = null);
+im.addEventListener("pointerup", () => drag = null);
+}
 $("run").onchange = async () => {
   status("loading model " + $("run").value + " ...");
   try { await api("model", {run: $("run").value}); status("model " + $("run").value); A.viewInfo(); A.predict(); }
@@ -461,7 +533,7 @@ setInterval(async () => { try { $("log").textContent = (await api("log")).log.sl
     try { await api("model", {run: viewRuns[0]}); } catch (e) { status(e.message, true); }
   }
   for (const p of L.presets) $("preset").add(new Option(p, p));
-  $("preset").value = "none"; $("maxs").disabled = true;
+  $("preset").value = "none"; syncPreset();
   if (!L.perm) { $("perm").disabled = true; $("perm").title = "找不到 ../perm/hair_models/perm_v1.0"; }
   fillSpecList(L);
   setHead(); refreshSource(); view();

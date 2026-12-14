@@ -6,6 +6,8 @@
 refine(..., source, band): only the strands near the A / B seam (blended, see refine); the projection itself is always
 of the whole hair, since the parameters describe a whole hairstyle.
 
+Perm has no collision handling: afterwards strands running through the head are repaired (strokeapp.headfix).
+
 The roots stay where they are (each output strand = Perm's strand decoded at that root, from the parameters fitted
 to the whole hairstyle), so source / root_uv of the fused hair still hold.
 
@@ -199,11 +201,15 @@ def refine(positions, prog=None, log=print, source=None, band=None, **opts):
             log("perm: no seam (one source only) -> unchanged")
             return P.copy(), dict(band=float(band), n=len(P), n_changed=0, ms=0)
     Y, info = project(P, prog, log, **opts)
-    if w is None:
-        out = Y.copy()
-    else:
-        out, i = P.copy(), w > 0
-        out[i] += w[i, None, None] * (Y[i] - P[i])
+    from strokeapp import headfix                                # Perm's strands may run through the head
+    i = np.ones(len(P), bool) if w is None else w > 0
+    before = float((headfix.depth(Y[i]) > headfix.DEEP).mean())
+    Y, _ = headfix.replace_through(Y, P)
+    out = P.copy()
+    out[i] = Y[i] if w is None else P[i] + w[i, None, None] * (Y[i] - P[i])
+    out[i], pushed = headfix.push_out(out[i])
+    info["through_head"] = [round(before * i.sum()), int((headfix.depth(out[i]) > headfix.DEEP).sum())]
+    log("perm: strands through the head %d -> %d, %d pushed to the surface" % (*info["through_head"], pushed))
     info = dict(info, band=float(band or 0), n_changed=len(P) if w is None else int((w > 0).sum()))
     if d is not None and (d < SEAM_CM).any():
         info["seam_diff_cm"] = [seam_diff(X, source, d) for X in (P, out)]

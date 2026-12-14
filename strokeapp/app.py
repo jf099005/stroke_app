@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import io
 import json
 import os
@@ -30,7 +31,7 @@ import numpy as np
 from PIL import Image
 
 from stroke import common as C
-from strokeapp import fusion, hairsrc, live, raster, thumbs
+from strokeapp import flow, fusion, hairsrc, live, raster, thumbs
 
 HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.html")
 FUSION_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fusion.html")
@@ -41,6 +42,7 @@ TRAIN_YAW = 70                                # the SV_* runs saw yaw 0 and |yaw
 HERE = os.path.dirname(os.path.abspath(__file__))
 DRAG_HTML = os.path.join(HERE, "drag.html")
 RECENT = os.path.join(OUT, "recent.json")     # recently loaded hairs (both pages), newest first
+MAX_RESULTS = 6         # results kept per fusion page (= the pages' result tabs)
 N_RECENT = 15
 RECENT_LOCK = threading.Lock()                 # A and B are loaded at the same time when a page is reopened
 FUSION_DEFAULT_B = ("braid", "twintails", "double_bun", "ponytail", "bun")   # fusion B default: a special hairstyle
@@ -145,16 +147,11 @@ class App:
         self.log = []
         # fusion page: two sessions (slots a, b), their last predictions / strokes, the fused hair and its view cache
         self.fs, self.fr, self.fst = {}, {}, {}
-        self.fz = None
-        self.fgen = 0
-        self.flock, self.fvlock = threading.Lock(), threading.Lock()
-        self.fviews = {}
+        # the results of both pages, one per result tab: {tab id: fused hair + its view cache + what it was made from}
+        self.results = dict(fusion=collections.OrderedDict(), drag=collections.OrderedDict())
+        self.flock, self.vlock = threading.Lock(), threading.Lock()
         self.fprog = None         # fusion.Progress of the running / last fusion (polled by the page)
         self.hviews = {}          # bald head views (scalp texture coordinates), independent of the hairs
-        self.dz = None            # drag page (/drag): the last drag fusion, its generation and view cache
-        self.dgen = 0
-        self.dlock = threading.Lock()
-        self.dviews = {}
 
     def say(self, msg):
         print(msg, flush=True)
@@ -209,6 +206,8 @@ class App:
             m = self.model(run)
             self.s, self.run, self.r, self.stroke = self._session(spec, image, m), run, None, None
         h = self.s.hair
+        if int(q.get("wisps") or 0):                     # grouped now, so that the first stroke does not wait (~1 s)
+            threading.Thread(target=self.s.wisp_ids, args=(int(q["wisps"]),), daemon=True).start()
         add_recent(spec, image, h.name)
         return dict(name=h.name, info=h.info, img=b64img(h.img), ref=b64img(h.ref), has_gt=h.labels is not None,
                     root_uv=h.root_uv is not None, blender_yaws=self.s.blender_yaws(),
@@ -295,8 +294,8 @@ class App:
                 raise ValueError("this hair file has no root_uv: no scalp view")
             b = s.base_rgb if base is None else live.srgb_to_lin(np.float32(base))
             tex = fusion.selection_texture(s.hair.root_uv, lab, live.srgb_to_lin(np.float32(col)), b)
-            return raster.shade_head(self._hview(yaw, pitch), tex)
-        return s.preview(dict(lab=lab), col, yaw, pitch, base)
+            return raster.shade_head(self._hview(yaw, pitch, self._win(q)), tex)
+        return s.preview(dict(lab=lab), col, yaw, pitch, base, self._win(q))
 
     def api_predict(self, q):
         if self.s is None:
@@ -305,7 +304,7 @@ class App:
             sts = {int(y): dataurl_mask(u) for y, u in q["strokes"].items()}
         else:
             sts = {0: dataurl_mask(q["stroke"])}
-        r = self.s.predict_multi(sts, float(q.get("threshold", 0.5)))
+        r = self.s.predict_multi(sts, float(q.get("threshold", 0.5)), int(q.get("wisps") or 0))
         self.r, self.strokes = r, sts
         self.stroke = sts.get(0, np.zeros((512, 512), bool))
         out = self._outputs(q, r)
@@ -326,6 +325,7 @@ class App:
     def api_save(self, q):
         if self.s is None or self.r is None:
             raise ValueError("nothing to save")
+        q = dict(q, win=None)                       # saved previews: never zoomed
         s, r = self.s, self.r
         name = s.hair.name.replace("/", "__").replace(" ", "_")
         od = os.path.join(OUT, time.strftime("%Y%m%d_%H%M%S") + "__" + name)
@@ -345,7 +345,7 @@ class App:
             if s.hair.root_uv is not None:
                 Image.fromarray(self._preview(dict(q, show="scalp", yaw=y, pitch=15), r["lab"])).save(
                     os.path.join(od, f"scalp_yaw{y}.png"))
-        np.savez_compressed(os.path.join(od, "pred.npz"), prob=r["prob"].astype(np.float16),
+        np.savez_compressed(os.path.join(od, "pred.npz"), prob=r["prob_raw"].astype(np.float16), selected=r["lab"],
                             hl2d=r["hl2d"] if r["hl2d"] is not None else np.zeros(0))
         json.dump(dict(spec=s.hair.spec, image=s.hair.info.get("image"), run=self.run, color=q.get("color"),
                        mode=q.get("mode"), stats=r["stats"], info=s.hair.info,
@@ -365,6 +365,58 @@ class App:
         from strokeapp import perm
         w, n = (int(x) for x in v.split("/"))
         return dict(perm.DEFAULTS, warmup=w, steps=n, band=float(q.get("perm_band") or 0))
+
+    @staticmethod
+    def _latent_sigma(q):
+        """q.latent = sigma (texels) of the Gaussian-mask blend in the strand VAE's latent space (strokeapp.latent); None = off"""
+        if q.get("preset") == fusion.KUNG:            # it has its own
+            return None
+        v = float(q.get("latent") or 0)
+        if not 0 <= v <= 60:
+            raise ValueError("latent: sigma 0 (off) .. 60 texels")
+        return v or None
+
+    # a result tab (q.tab): ~0.3 GB per 100 k strands, twice that with Perm -> the MAX_RESULTS last used ones per page
+    def _result(self, page, q):
+        """the fused hair of the page's result tab, None = nothing fused there (or dropped)"""
+        with self.vlock:
+            z = self.results[page].get(str(q.get("tab")))
+            if z is not None:
+                self.results[page].move_to_end(str(q.get("tab")))
+        return z
+
+    def _inputs(self, slots):
+        """what a fusion is made from, taken when it starts (the page's hairs / strokes may change while it runs or later)"""
+        return dict(hairs=[self.fs[k] for k in slots], base=[self.fs[k].base_rgb for k in slots], run=self.run,
+                    pred=[self.fr.get(k) for k in slots], strokes=[dict(self.fst.get(k, {})) for k in slots])
+
+    def _add_result(self, page, q, z, inputs, **args):
+        """keep z as the tab's result, with its inputs (_inputs); its other yaws are rendered in the background (~0.6 s each) until it is replaced or closed"""
+        tab, R = str(q.get("tab")), self.results[page]
+        z.update(page=page, views={}, jit=raster.strand_jitter(len(z["positions"])), args=args, **inputs)
+        with self.vlock:
+            R[tab] = z
+            R.move_to_end(tab)
+            while len(R) > MAX_RESULTS:
+                R.popitem(last=False)
+
+        def warm():
+            for y in sorted(range(-180, 180, 15), key=abs):
+                if R.get(tab) is not z:
+                    return
+                self._zview(z, y, 0)
+        threading.Thread(target=warm, daemon=True).start()
+
+    def api_result_close(self, q):
+        with self.vlock:
+            self.results[q["page"]].pop(str(q.get("tab")), None)
+        return {}
+
+    @staticmethod
+    def _need(z):
+        if z is None:
+            raise ValueError("這個分頁沒有融合結果（尚未融合，或因結果太多已釋放）：請按「融合」")
+        return z
 
     def api_fusion_list(self, _):
         hairs = hairsrc.discover()
@@ -399,7 +451,7 @@ class App:
 
     def _fslot(self, slot):
         if slot not in self.fs:
-            raise ValueError(f"load hair {slot.upper()} first")
+            raise ValueError(f"load hair {slot[-1].upper()} first")
         return self.fs[slot]
 
     @staticmethod
@@ -418,7 +470,7 @@ class App:
             sts = {int(y): dataurl_mask(u) for y, u in q["strokes"].items()}
         else:
             sts = {0: dataurl_mask(q["stroke"])}
-        r = s.predict_multi(sts, float(q.get("threshold", 0.5)))
+        r = s.predict_multi(sts, float(q.get("threshold", 0.5)), int(q.get("wisps") or 0))
         self.fr[slot], self.fst[slot] = r, {y: st for y, st in sts.items() if st.any()}
         y = int(q.get("draw_yaw", 0))
         return dict(slot=slot, labels=b64img(s.labels_overlay(r)), stats=r["stats"], draw_yaw=y,
@@ -433,36 +485,130 @@ class App:
         out = dict(slot=slot, draw_yaw=y, img=b64img(v["img"]), src=v["src"])
         if slot in self.fr:
             out["labels"] = b64img(self._overlay(s, self.fr[slot]["lab"], y))
-        z = self.fz if slot in ("a", "b") else self.dz
-        if z is not None:
+        z = self._result("fusion" if slot in ("a", "b") else "drag", q)
+        if z is not None and z["hairs"]["ab".index(slot[-1])] is s:          # (the tab may be of an earlier hair)
             out["used"] = b64img(self._overlay(s, z["used"]["ab".index(slot[-1])], y))
         return out
 
-    def _fcolors(self, q):
-        """per-strand albedo (linear) of the fused hair: each source's photo hair color, or the picked A / B colors"""
-        z = self.fz
+    def _colors(self, q, z):
+        """per-strand albedo (linear) of a fused hair, q.colors = photo: each source's photo hair color; uniform: the
+        photo hair color of one of them (q.uni = a / b) for the whole hair; source: the picked A / B colors"""
         if q.get("colors") == "source":
             cols = [live.srgb_to_lin(np.float32(hex_rgb(q.get(k, d)))) for k, d in (("col_a", "#3a6ee8"),
                                                                                     ("col_b", "#f0a020"))]
         else:
-            cols = [self.fs[k].base_rgb for k in ("a", "b")]
-        alb = np.where(z["source"][:, None] == 0, cols[0][None], cols[1][None]).astype(np.float32)
+            cols = z["base"]
+            if q.get("colors") == "uniform":
+                cols = [cols[q.get("uni") == "b"]] * 2
+        if z.get("mix") is not None and q.get("colors") != "source":      # base(kung): its color map = both colors blended
+            w = z["mix"][:, None]                                          # (sRGB) by the same blurred mask
+            c = [np.asarray(x, np.float32) ** (1 / 2.2) for x in cols]
+            alb = (((1 - w) * c[0] + w * c[1]) ** 2.2).astype(np.float32)
+        else:
+            alb = np.where(z["source"][:, None] == 0, cols[0][None], cols[1][None]).astype(np.float32)
         return alb * z["jit"][:, None]
 
-    def _fview(self, gen, yaw, pitch, pre=False):
-        """pre: the fused hair before the Perm projection (when there was one)"""
-        pre = pre and self.fz.get("positions_pre") is not None
-        k = (gen, round(yaw / 5) * 5 % 360, round(pitch / 5) * 5, pre)
-        with self.fvlock:
-            v = self.fviews.get(k)
+    @staticmethod
+    def _win(q):
+        """q.win = [x, y, zoom] of a zoomed preview (raster.view), None = the whole image"""
+        if not q.get("win"):
+            return None
+        x, y, zoom = (float(v) for v in q["win"])
+        return (x, y, min(zoom, 16.0)) if zoom > 1 else None
+
+    @staticmethod
+    def _zoomed(z, yaw, pitch, win, pre=False):
+        pre = pre and z.get("positions_pre") is not None
+        return raster.zoom_view(z.setdefault("zviews", collections.OrderedDict()),
+                                z["positions_pre" if pre else "positions"], yaw, pitch, win, raster.head_center(), pre)
+
+    def _seam(self, q, z):
+        """close-ups of the junction of the two sources (raster.seam_views): each in the preview's colors and with the
+        sources marked (the A / B colors)"""
+        self._need(z)
+        if "seam" not in z:
+            z["seam"] = raster.seam_views(z["positions"], z["source"])
+        places, n = z["seam"]
+        zoom = min(max(float(q.get("seam_zoom", 4)), 1.5), 12.0)
+        cols = [self._colors(x, z) for x in (q, dict(q, colors="source"))]
+        out = []
+        for p in places:
+            win = tuple(min(max(p[k], 0.5 / zoom), 1 - 0.5 / zoom) for k in "xy") + (zoom,)
+            v = self._zoomed(z, p["yaw"], p["pitch"], win, pre=q.get("show") == "pre")
+            out.append(dict(yaw=p["yaw"], pitch=p["pitch"], win=win, images=[raster.shade(v, c) for c in cols]))
+        return out, n
+
+    def _seam_out(self, q, z):
+        views, n = self._seam(q, z)
+        return dict(n_seam=n, views=[dict(yaw=v["yaw"], pitch=v["pitch"], win=v["win"], img=b64img(v["images"][0]),
+                                          marked=b64img(v["images"][1])) for v in views])
+
+    def _save_seam(self, q, z, od):
+        for i, v in enumerate(self._seam(dict(q, show="hair"), z)[0]):
+            for im, sfx in zip(v["images"], ("", "_source")):
+                Image.fromarray(im).save(os.path.join(od, f"seam{i}_yaw{v['yaw']}_pitch{v['pitch']}{sfx}.png"))
+
+    def _flow(self, q, z, slots):
+        """the scalp flow field of a fused hair and its |div| (strokeapp.flow; ~0.5-3 s once per result), q.show = pre:
+        before Perm; q.flow = a / b: of that hair alone, as loaded (needs no fusion)
+        -> (arrow image, |div| image, stats, flow.compute's result)"""
+        def run(P, source):
+            t0 = time.time()
+            r = flow.compute(P)
+            return r, flow.cell_sources(P, source, r), round(1000 * (time.time() - t0))
+        if q.get("flow") in ("a", "b"):
+            i = "ab".index(q["flow"])
+            s = self._fslot(slots[i])
+            if s.flow is None:
+                s.flow = run(s.hair.positions, np.zeros(len(s.hair.positions), np.int8))
+            r, src, ms = s.flow
+            src = np.where(src == 0, i, src)                # the same hair may be loaded as A and as B
+        else:
+            self._need(z)
+            pre = q.get("show") == "pre" and z.get("positions_pre") is not None
+            k = "flow_pre" if pre else "flow"
+            if k not in z:
+                z[k] = run(z["positions_pre" if pre else "positions"], z["source"])
+            r, src, ms = z[k]
+        cols = [tuple(int(255 * v) for v in hex_rgb(q.get(c, d))) for c, d in (("col_a", "#3a6ee8"), ("col_b", "#f0a020"))]
+        return (*flow.images(r, src, *cols), dict(flow.stats(r, src), ms=ms), r)
+
+    def _flow_out(self, q, z, slots):
+        arr, div, st, _ = self._flow(q, z, slots)
+        return dict(flow=b64img(arr), div=b64img(div), stats=st)
+
+    def _save_flow(self, q, z, od):
+        arr, div, st, r = self._flow(dict(q, show="hair", flow=None), z, None)
+        Image.fromarray(arr).save(os.path.join(od, "flow.png"))
+        Image.fromarray(div).save(os.path.join(od, "div.png"))
+        np.savez_compressed(os.path.join(od, "flow.npz"), vec=r["vec"], flux=r["flux"], ok=r["ok"], valid=r["valid"])
+        return st
+
+    def api_fusion_flow(self, q):
+        return self._flow_out(q, self._result("fusion", q), ("a", "b"))
+
+    def api_drag_flow(self, q):
+        return self._flow_out(q, self._result("drag", q), ("da", "db"))
+
+    def api_fusion_seam(self, q):
+        return self._seam_out(q, self._result("fusion", q))
+
+    def api_drag_seam(self, q):
+        return self._seam_out(q, self._result("drag", q))
+
+    def _zview(self, z, yaw, pitch, pre=False):
+        """an unzoomed view of a result (cached with it); pre: before the Perm projection (when there was one)"""
+        pre = pre and z.get("positions_pre") is not None
+        k = (round(yaw / 5) * 5 % 360, round(pitch / 5) * 5, pre)
+        v = z["views"].get(k)
         if v is None:
-            v = raster.view(self.fz["positions_pre" if pre else "positions"], k[1], k[2], center=raster.head_center())
-            with self.fvlock:
-                if gen == self.fgen:
-                    self.fviews[k] = v
+            v = raster.view(z["positions_pre" if pre else "positions"], k[0], k[1], center=raster.head_center())
+            z["views"][k] = v
         return v
 
-    def _hview(self, yaw, pitch):
+    def _hview(self, yaw, pitch, win=None):
+        if win is not None:
+            return raster.head_view(yaw, pitch, win=win)
         k = (round(yaw / 5) * 5 % 360, round(pitch / 5) * 5)
         if k not in self.hviews:
             self.hviews[k] = raster.head_view(*k)
@@ -474,23 +620,67 @@ class App:
         tex = np.full((256, 256, 3), np.nan)
         if s is not None and s.hair.root_uv is not None:
             tex[fusion.region_of(s.hair.root_uv)] = rgb
-        return raster.shade_head(self._hview(float(q.get("yaw", 0)), float(q.get("pitch", 0))), tex)
+        return raster.shade_head(self._hview(float(q.get("yaw", 0)), float(q.get("pitch", 0)), self._win(q)), tex)
 
-    def _fpreview(self, q):
+    def _solo(self, q, slots):
+        """q.show = a / b: that hairstyle alone as it was loaded (before any fusion), from the same camera as the fused
+        hair; q.colors as in _colors"""
+        i = "ab".index(q["show"])
+        s = self._fslot(slots[i])
+        if q.get("colors") == "source":
+            k, d = (("col_a", "#3a6ee8"), ("col_b", "#f0a020"))[i]
+            rgb = live.srgb_to_lin(np.float32(hex_rgb(q.get(k, d))))
+        else:
+            c = self.fs.get(slots[q.get("uni") == "b"]) if q.get("colors") == "uniform" else s
+            rgb = (c or s).base_rgb                 # uniform, but that hair is not loaded yet: its own color
+        v = raster.zoom_view(s.pviews, s.hair.positions, float(q.get("yaw", 0)), float(q.get("pitch", 0)),
+                             self._win(q) or (0.5, 0.5, 1.0), raster.head_center(), keep=48,
+                             head="perm" if q.get("head") == "perm" else None)
+        return raster.shade(v, (rgb[None] * s.jit[:, None]).astype(np.float32))
+
+    def _on_perm_head(self, q, z, slots):
+        """q.head = perm: the fused hair (q.show = pre: before Perm; a / b: that hair alone) on Perm's own head"""
+        if q.get("show") in ("a", "b"):
+            return self._solo(q, slots)
+        self._need(z)
+        pre = q.get("show") == "pre" and z.get("positions_pre") is not None
+        v = raster.zoom_view(z.setdefault("hviews", collections.OrderedDict()), z["positions_pre" if pre else "positions"],
+                             float(q.get("yaw", 0)), float(q.get("pitch", 0)), self._win(q) or (0.5, 0.5, 1.0),
+                             raster.head_center(), pre, keep=48, head="perm")
+        return raster.shade(v, self._colors(q, z))
+
+    @staticmethod
+    def _pre(z):
+        """file name part of the hair before the post-steps"""
+        return "pre_post" if z["stats"].get("latent") else "pre_perm"
+
+    def _save_perm_head(self, q, z, slots, od):
+        if z["stats"].get("perm"):
+            for y in (0, 45, -45, 180):
+                Image.fromarray(self._on_perm_head(dict(q, show="hair", yaw=y, pitch=0), z, slots)).save(
+                    os.path.join(od, f"preview_perm_head_yaw{y}.png"))
+
+    def _fpreview(self, q, z=None):
         """the fused hair, or (show = scalp) A's and B's bald heads with their scalp textures (q.scalp: mask / mask0 / prob);
         no fusion yet (or the page has none: q.fused = false): the bald heads, A's roots in A's color, B's unused (gray)"""
-        if self.fz is None or q.get("fused") is False:
+        if q.get("head") == "perm":
+            return self._on_perm_head(q, z or self._result("fusion", q), ("a", "b"))
+        if q.get("show") in ("a", "b"):
+            return self._solo(q, ("a", "b"))
+        if q.get("fused") is False:
             ca = live.srgb_to_lin(np.float32(hex_rgb(q.get("col_a", "#3a6ee8"))))
             return raster.two_heads([self._root_head(q, "a", ca), self._root_head(q, "b", (0.3, 0.3, 0.3))])
+        z = self._need(z or self._result("fusion", q))
         yaw, pitch = float(q.get("yaw", 0)), float(q.get("pitch", 0))
         if q.get("show") == "scalp":
             cols = [live.srgb_to_lin(np.float32(hex_rgb(q.get(k, d)))) for k, d in (("col_a", "#3a6ee8"),
                                                                                     ("col_b", "#f0a020"))]
-            v = self._hview(yaw, pitch)
-            texs = fusion.head_textures(self.fz, q.get("scalp", "mask"), *cols)
+            v = self._hview(yaw, pitch, self._win(q))
+            texs = fusion.head_textures(z, q.get("scalp", "mask"), *cols)
             return raster.two_heads([raster.shade_head(v, t) for t in texs])
-        v = self._fview(self.fz["gen"], yaw, pitch, pre=q.get("show") == "pre")
-        return raster.shade(v, self._fcolors(q))
+        win, pre = self._win(q), q.get("show") == "pre"
+        v = self._zview(z, yaw, pitch, pre) if win is None else self._zoomed(z, yaw, pitch, win, pre)
+        return raster.shade(v, self._colors(q, z))
 
     def api_fusion_run(self, q):
         combine = q.get("combine", "a")
@@ -501,7 +691,7 @@ class App:
         if not self.flock.acquire(blocking=False):
             raise RuntimeError("a fusion is already running")
         preset = q.get("preset", "none")
-        prog = self.fprog = fusion.Progress("none" if combine == "strands" else preset, perm=self._perm_opts(q))
+        prog = self.fprog = fusion.Progress("none" if combine == "strands" else preset, perm=self._perm_opts(q), latent=self._latent_sigma(q))
         try:
             return self._fusion_run(q, combine, prog)
         except Exception as e:
@@ -511,25 +701,13 @@ class App:
     def _fusion_run(self, q, combine, prog):
         try:
             sa, sb = self.fs["a"], self.fs["b"]
+            inputs = self._inputs(("a", "b"))
             thr = float(q.get("threshold", 0.5))
             pb = self.fr["b"]["prob"] if "b" in self.fr else np.zeros(len(sb.hair.positions), np.float32)
             z = fusion.run(sa.hair, self.fr["a"]["prob"], sb.hair, pb, combine, q.get("preset", "none"), thr,
-                           int(q.get("max_strands") or 0) or None, log=self.say, prog=prog, perm=self._perm_opts(q))
-            with self.fvlock:
-                self.fgen += 1
-                self.fviews = {}
-            z.update(gen=self.fgen, jit=raster.strand_jitter(len(z["positions"])),
-                     args=dict(combine=combine, preset=q.get("preset", "none"), threshold=thr,
-                               max_strands=q.get("max_strands"), perm=self._perm_opts(q)))
-            self.fz = z
-            gen = self.fgen
-
-            def warm():                  # other yaws in the background (each ~0.6 s once); stops at a newer fusion
-                for y in sorted(range(-180, 180, 15), key=abs):
-                    if self.fgen != gen:
-                        return
-                    self._fview(gen, y, 0)
-            threading.Thread(target=warm, daemon=True).start()
+                           int(q.get("max_strands") or 0) or None, log=self.say, prog=prog, perm=self._perm_opts(q), latent=self._latent_sigma(q))
+            self._add_result("fusion", q, z, inputs, combine=combine, preset=q.get("preset", "none"), threshold=thr,
+                             max_strands=q.get("max_strands"), perm=self._perm_opts(q), latent=self._latent_sigma(q))
         finally:
             self.flock.release()
         # on each slot's drawing view: A's strands that are replaced / B's strands that are taken
@@ -537,7 +715,7 @@ class App:
         used_a = self._overlay(sa, z["used"][0], dy.get("a", 0))
         used_b = self._overlay(sb, z["used"][1], dy.get("b", 0))
         out = dict(masks=b64img(fusion.mask_sheet(z), ".png"), used_a=b64img(used_a), used_b=b64img(used_b),
-                   preview=b64img(self._fpreview(q)), stats=z["stats"])
+                   preview=b64img(self._fpreview(q, z)), stats=z["stats"])
         prog.finish()
         return out
 
@@ -548,10 +726,10 @@ class App:
         return dict(preview=b64img(self._fpreview(q)))
 
     def api_fusion_save(self, q):
-        z = self.fz
-        if z is None:
-            raise ValueError("run a fusion first")
-        sa, sb = self.fs["a"], self.fs["b"]
+        z = self._result("fusion", q)
+        self._need(z)
+        q = dict(q, win=None)                       # saved previews: never zoomed
+        sa, sb = z["hairs"]
         name = "__".join(x.hair.name.replace("/", "_").replace(" ", "_") for x in (sa, sb))[:120]
         od = os.path.join(OUT, "fusion", time.strftime("%Y%m%d_%H%M%S") + "__" + name)
         os.makedirs(od, exist_ok=True)
@@ -559,35 +737,41 @@ class App:
         if z["root_uv"] is not None:
             out["root_uv"] = z["root_uv"]
         np.savez(os.path.join(od, "fused_strands.npz"), **out)
-        if z.get("positions_pre") is not None:            # Perm: the fused hair before the projection (same strands)
-            np.savez(os.path.join(od, "fused_strands_pre_perm.npz"), **dict(out, positions=z["positions_pre"]))
-        for k, s in (("a", sa), ("b", sb)):
+        if z.get("positions_pre") is not None:            # before the latent blend / Perm (same strands)
+            np.savez(os.path.join(od, f"fused_strands_{self._pre(z)}.npz"), **dict(out, positions=z["positions_pre"]))
+        for k, s, pred, strokes in zip("ab", z["hairs"], z["pred"], z["strokes"]):
             Image.fromarray(s.hair.img).save(os.path.join(od, f"input_{k}.png"))
-            if k in self.fr:
-                for y, st in self.fst[k].items():      # stroke per drawing view (+ the image drawn on, non-front)
+            if pred is not None:
+                for y, st in strokes.items():      # stroke per drawing view (+ the image drawn on, non-front)
                     sfx = f"_yaw{y:+d}" if y else ""
                     Image.fromarray(st.astype(np.uint8) * 255).save(os.path.join(od, f"stroke_{k}{sfx}.png"))
                     if y:
                         Image.fromarray(s.draw_view(y)["img"]).save(os.path.join(od, f"input_{k}{sfx}.png"))
-                np.save(os.path.join(od, f"prob_{k}.npy"), self.fr[k]["prob"].astype(np.float16))
+                np.save(os.path.join(od, f"prob_{k}.npy"), pred["prob_raw"].astype(np.float16))
+                np.save(os.path.join(od, f"selected_{k}.npy"), pred["lab"])
         if z["mask"] is not None:
             Image.fromarray(z["mask"].astype(np.uint8) * 255).save(os.path.join(od, "mask.png"))
         if z["mask0"] is not None:
             Image.fromarray(z["mask0"].astype(np.uint8) * 255).save(os.path.join(od, "mask_stage1.png"))
         if z["region"] is not None:
             for y in (0, 90, 180, -90):
-                Image.fromarray(self._fpreview(dict(q, show="scalp", scalp="mask", yaw=y, pitch=15))).save(
+                Image.fromarray(self._fpreview(dict(q, show="scalp", scalp="mask", yaw=y, pitch=15), z)).save(
                     os.path.join(od, f"scalp_yaw{y}.png"))
         Image.fromarray(fusion.mask_sheet(z)).save(os.path.join(od, "masks.png"))
         for y in (0, 45, -45, 180):
-            Image.fromarray(raster.shade(self._fview(z["gen"], y, 0), self._fcolors(q))).save(
+            Image.fromarray(raster.shade(self._zview(z, y, 0), self._colors(q, z))).save(
                 os.path.join(od, f"preview_yaw{y}.png"))
             if z.get("positions_pre") is not None:
-                Image.fromarray(raster.shade(self._fview(z["gen"], y, 0, pre=True), self._fcolors(q))).save(
-                    os.path.join(od, f"preview_pre_perm_yaw{y}.png"))
-        json.dump(dict(a=dict(spec=sa.hair.spec, image=sa.hair.info.get("image"), stroke_yaws=sorted(self.fst.get("a", {}))),
-                       b=dict(spec=sb.hair.spec, image=sb.hair.info.get("image"), stroke_yaws=sorted(self.fst.get("b", {}))),
-                       run=self.run, **z["args"],
+                Image.fromarray(raster.shade(self._zview(z, y, 0, pre=True), self._colors(q, z))).save(
+                    os.path.join(od, f"preview_{self._pre(z)}_yaw{y}.png"))
+        if z.get("mask_soft") is not None:
+            Image.fromarray((z["mask_soft"] * 255).round().astype(np.uint8)).save(os.path.join(od, "mask_kung_blurred.png"))
+        self._save_seam(q, z, od)
+        self._save_perm_head(q, z, ("a", "b"), od)
+        self._save_flow(q, z, od)
+        json.dump(dict(a=dict(spec=sa.hair.spec, image=sa.hair.info.get("image"), stroke_yaws=sorted(z["strokes"][0])),
+                       b=dict(spec=sb.hair.spec, image=sb.hair.info.get("image"), stroke_yaws=sorted(z["strokes"][1])),
+                       run=z["run"], **z["args"],
                        stats=z["stats"]), open(os.path.join(od, "meta.json"), "w"), indent=1, default=str)
         self.say(f"saved {od}")
         return dict(dir=od)
@@ -635,33 +819,16 @@ class App:
         im[..., 0], im[..., 1], im[..., 3] = rc[..., 0], rc[..., 1], on * 255
         return dict(img=b64img(img), tex=self._png(im))
 
-    def _dcolors(self, q, z):
-        if q.get("colors") == "source":
-            cols = [live.srgb_to_lin(np.float32(hex_rgb(q.get(k, d)))) for k, d in (("col_a", "#3a6ee8"),
-                                                                                    ("col_b", "#f0a020"))]
-        else:
-            cols = [self.fs[k].base_rgb for k in ("da", "db")]
-        alb = np.where(z["source"][:, None] == 0, cols[0][None], cols[1][None]).astype(np.float32)
-        return alb * z["jit"][:, None]
-
-    def _dview(self, z, yaw, pitch, pre=False):
-        pre = pre and z.get("positions_pre") is not None
-        k = (z["gen"], round(yaw / 5) * 5 % 360, round(pitch / 5) * 5, pre)
-        with self.dlock:
-            v = self.dviews.get(k)
-        if v is None:
-            v = raster.view(z["positions_pre" if pre else "positions"], k[1], k[2], center=raster.head_center())
-            with self.dlock:
-                if z["gen"] == self.dgen:
-                    self.dviews[k] = v
-        return v
-
     def _dpreview(self, q, z=None):
         """the fused hair, or (show = scalp) B's bald head: the placed region in A's color, the rest of B's roots in B's;
         no fusion yet (or the page has none: q.fused = false): B's bald head, its roots in B's color"""
-        z = z or self.dz
-        if z is None or q.get("fused") is False:
+        if q.get("head") == "perm":
+            return self._on_perm_head(q, z or self._result("drag", q), ("da", "db"))
+        if q.get("show") in ("a", "b"):
+            return self._solo(q, ("da", "db"))
+        if q.get("fused") is False:
             return self._root_head(q, "db", live.srgb_to_lin(np.float32(hex_rgb(q.get("col_b", "#f0a020")))))
+        z = self._need(z or self._result("drag", q))
         yaw, pitch = float(q.get("yaw", 0)), float(q.get("pitch", 0))
         if q.get("show") == "scalp":
             ca, cb = [live.srgb_to_lin(np.float32(hex_rgb(q.get(k, d)))) for k, d in (("col_a", "#3a6ee8"),
@@ -670,8 +837,10 @@ class App:
             m = z["mask0"] if q.get("scalp") == "mask0" else z["mask"]
             tex[z["regions"][1]] = cb
             tex[m] = ca
-            return raster.shade_head(self._hview(yaw, pitch), tex)
-        return raster.shade(self._dview(z, yaw, pitch, pre=q.get("show") == "pre"), self._dcolors(q, z))
+            return raster.shade_head(self._hview(yaw, pitch, self._win(q)), tex)
+        win, pre = self._win(q), q.get("show") == "pre"
+        v = self._zview(z, yaw, pitch, pre) if win is None else self._zoomed(z, yaw, pitch, win, pre)
+        return raster.shade(v, self._colors(q, z))
 
     def api_drag_run(self, q):
         sa, sb = self._dslots()
@@ -683,31 +852,19 @@ class App:
         # one fusion at a time (shared with /fusion: the refine hooks report to one Progress, polled at fusion_progress)
         if not self.flock.acquire(blocking=False):
             raise RuntimeError("a fusion is already running")
-        prog = self.fprog = fusion.Progress(preset, perm=self._perm_opts(q))
+        inputs = self._inputs(("da", "db"))
+        prog = self.fprog = fusion.Progress(preset, perm=self._perm_opts(q), latent=self._latent_sigma(q))
         prog.names.update(memb_a="B 髮絲→格點", memb_b="A（移過來）髮絲→格點")
         try:
             z = fusion.drag_run(sa.hair, self.fr["da"]["prob"], sb.hair, d, float(q.get("deg", 0)), orient, preset,
-                                max_strands, log=self.say, prog=prog, perm=self._perm_opts(q))
+                                max_strands, log=self.say, prog=prog, perm=self._perm_opts(q), latent=self._latent_sigma(q))
         except Exception as e:
             prog.finish(error=f"{type(e).__name__}: {e}")
             raise
         finally:
             self.flock.release()
-        with self.dlock:
-            self.dgen += 1
-            self.dviews = {}
-            z.update(gen=self.dgen, jit=raster.strand_jitter(len(z["positions"])),
-                     args=dict(d=d, deg=float(q.get("deg", 0)), orient=orient, preset=preset, max_strands=max_strands,
-                               perm=self._perm_opts(q)))
-            self.dz = z
-        gen = self.dgen
-
-        def warm():
-            for y in sorted(range(-180, 180, 15), key=abs):
-                if self.dgen != gen:
-                    return
-                self._dview(z, y, 0)
-        threading.Thread(target=warm, daemon=True).start()
+        self._add_result("drag", q, z, inputs, d=d, deg=float(q.get("deg", 0)), orient=orient, preset=preset,
+                         max_strands=max_strands, perm=self._perm_opts(q), latent=self._latent_sigma(q))
         dy = q.get("draw_yaws") or {}
         out = dict(preview=b64img(self._dpreview(q, z)), stats=z["stats"],
                    used_a=b64img(self._overlay(sa, z["used"][0], dy.get("a", 0))),
@@ -719,39 +876,45 @@ class App:
         return dict(preview=b64img(self._dpreview(q)))
 
     def api_drag_save(self, q):
-        z = self.dz
-        if z is None:
-            raise ValueError("place A's region first")
-        sa, sb = self._dslots()
+        z = self._result("drag", q)
+        self._need(z)
+        q = dict(q, win=None)                       # saved previews: never zoomed
+        sa, sb = z["hairs"]
         name = "__".join(x.hair.name.replace("/", "_").replace(" ", "_") for x in (sa, sb))[:120]
         od = os.path.join(OUT, "drag", time.strftime("%Y%m%d_%H%M%S") + "__" + name)
         os.makedirs(od, exist_ok=True)
         np.savez(os.path.join(od, "fused_strands.npz"), positions=z["positions"], source=z["source"], root_uv=z["root_uv"])
         if z.get("positions_pre") is not None:
-            np.savez(os.path.join(od, "fused_strands_pre_perm.npz"), positions=z["positions_pre"], source=z["source"],
+            np.savez(os.path.join(od, f"fused_strands_{self._pre(z)}.npz"), positions=z["positions_pre"], source=z["source"],
                      root_uv=z["root_uv"])
         Image.fromarray(sa.hair.img).save(os.path.join(od, "input_a.png"))
         Image.fromarray(sb.hair.img).save(os.path.join(od, "input_b.png"))
-        for y, st in self.fst.get("da", {}).items():
+        for y, st in z["strokes"][0].items():
             sfx = f"_yaw{y:+d}" if y else ""
             Image.fromarray(st.astype(np.uint8) * 255).save(os.path.join(od, f"stroke_a{sfx}.png"))
             if y:
                 Image.fromarray(sa.draw_view(y)["img"]).save(os.path.join(od, f"input_a{sfx}.png"))
-        np.save(os.path.join(od, "prob_a.npy"), self.fr["da"]["prob"].astype(np.float16))
+        np.save(os.path.join(od, "prob_a.npy"), z["pred"][0]["prob_raw"].astype(np.float16))
+        np.save(os.path.join(od, "selected_a.npy"), z["pred"][0]["lab"])
         Image.fromarray(z["src"].astype(np.uint8) * 255).save(os.path.join(od, "mask_a_source.png"))
         Image.fromarray(z["mask0"].astype(np.uint8) * 255).save(os.path.join(od, "mask_a_placed.png"))
         Image.fromarray(z["mask"].astype(np.uint8) * 255).save(os.path.join(od, "mask_final.png"))   # after refine
         Image.fromarray((z["regions"][1] & ~z["mask"]).astype(np.uint8) * 255).save(os.path.join(od, "mask_b.png"))
         for y in (0, 45, -45, 180):
-            Image.fromarray(raster.shade(self._dview(z, y, 0), self._dcolors(q, z))).save(
+            Image.fromarray(raster.shade(self._zview(z, y, 0), self._colors(q, z))).save(
                 os.path.join(od, f"preview_yaw{y}.png"))
             if z.get("positions_pre") is not None:
-                Image.fromarray(raster.shade(self._dview(z, y, 0, pre=True), self._dcolors(q, z))).save(
-                    os.path.join(od, f"preview_pre_perm_yaw{y}.png"))
+                Image.fromarray(raster.shade(self._zview(z, y, 0, pre=True), self._colors(q, z))).save(
+                    os.path.join(od, f"preview_{self._pre(z)}_yaw{y}.png"))
             Image.fromarray(self._dpreview(dict(q, show="scalp", yaw=y, pitch=15), z)).save(
                 os.path.join(od, f"scalp_yaw{y}.png"))
-        json.dump(dict(a=dict(spec=sa.hair.spec, image=sa.hair.info.get("image"), stroke_yaws=sorted(self.fst.get("da", {}))),
-                       b=dict(spec=sb.hair.spec, image=sb.hair.info.get("image")), run=self.run, **z["args"],
+        if z.get("mask_soft") is not None:
+            Image.fromarray((z["mask_soft"] * 255).round().astype(np.uint8)).save(os.path.join(od, "mask_kung_blurred.png"))
+        self._save_seam(q, z, od)
+        self._save_perm_head(q, z, ("da", "db"), od)
+        self._save_flow(q, z, od)
+        json.dump(dict(a=dict(spec=sa.hair.spec, image=sa.hair.info.get("image"), stroke_yaws=sorted(z["strokes"][0])),
+                       b=dict(spec=sb.hair.spec, image=sb.hair.info.get("image")), run=z["run"], **z["args"],
                        cen=[float(c) for c in z["cen"]], stats=z["stats"]),
                   open(os.path.join(od, "meta.json"), "w"), indent=1, default=str)
         self.say(f"saved {od}")
@@ -783,7 +946,7 @@ def handler(app):
         def do_GET(self):
             if self.path in ("/", "/index.html"):
                 return self._send(200, open(HTML, "rb").read(), "text/html; charset=utf-8")
-            if self.path.split("?")[0] in ("/picker.js", "/slot.js"):
+            if self.path.split("?")[0] in ("/picker.js", "/slot.js", "/preview.js"):
                 return self._send(200, open(os.path.join(HERE, self.path.split("?")[0][1:]), "rb").read(),
                                   "text/javascript; charset=utf-8")
             if self.path.split("?")[0] in ("/drag", "/drag.html"):

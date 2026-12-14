@@ -1,0 +1,232 @@
+// Shared by the three pages: zooming of the 3D preview (#prev) and the close-ups of the A / B junction.
+// Needs from the page: $, api, status. The server renders the zoomed window itself (raster.view win = [x, y, zoom]:
+// window center as a fraction of the unzoomed image), so strands get finer, not just bigger.
+
+class PrevZoom {
+  // opt.view(): request the preview again; opt.two(): the image shows two heads side by side (each the central half)
+  constructor(img, opt) {
+    this.img = img; this.stage = img.parentElement; this.view = opt.view; this.two = opt.two || (() => false);
+    this.w = [.5, .5, 1]; this.shown = this.w; this.timer = null;
+    this.stage.style.overflow = "hidden";
+    const t = this.tag = document.createElement("button");
+    t.style.cssText = "position:absolute;right:6px;top:6px;padding:2px 7px;font-size:12px;opacity:.85";
+    t.title = "滾輪縮放、Shift + 拖曳平移；按這裡或雙擊還原"; t.hidden = true; t.onclick = () => this.reset();
+    this.stage.appendChild(t);
+    img.addEventListener("wheel", e => this.wheel(e), {passive: false});
+    img.addEventListener("dblclick", () => this.reset());
+    let pan = null;
+    img.addEventListener("pointerdown", e => {
+      if (!e.shiftKey || e.button) return;
+      pan = [e.clientX, e.clientY, ...this.w]; img.setPointerCapture(e.pointerId);
+    });
+    img.addEventListener("pointermove", e => {
+      if (!pan) return;
+      const s = this.stage.clientWidth * pan[4];
+      this.set([pan[2] - (e.clientX - pan[0]) / s, pan[3] - (e.clientY - pan[1]) / s, pan[4]]);
+    });
+    for (const n of ["pointerup", "pointercancel"]) img.addEventListener(n, () => pan = null);
+  }
+  params() { return this.w[2] > 1 ? {win: this.w} : {}; }
+  wheel(e) {
+    const [x, y, z] = this.w, z1 = Math.max(1, Math.min(12, z * Math.pow(1.25, e.deltaY < 0 ? 1 : -1)));
+    if (z1 === z) return;                       // at the limits: let the page scroll
+    e.preventDefault();
+    const b = this.stage.getBoundingClientRect();
+    let u = (e.clientX - b.left) / b.width; const v = (e.clientY - b.top) / b.height;
+    if (this.two()) u = .25 + u % .5;
+    const k = 1 / z - 1 / z1;                   // the point under the cursor stays there
+    this.set(z1 < 1.01 ? [.5, .5, 1] : [x + (u - .5) * k, y + (v - .5) * k, z1]);
+  }
+  link(o) { this.peer = o; o.peer = this; }      // two images that always show the same window
+  set(w) {
+    const z = w[2], h = .5 / z, c = v => Math.max(h, Math.min(1 - h, v));
+    this.w = [c(w[0]), c(w[1]), z];
+    this.paint();
+    if (this.peer) { this.peer.w = this.w; this.peer.paint(); }
+    if (!this.timer) this.timer = setTimeout(() => { this.timer = null; this.view(); }, 60);
+  }
+  reset() { if (this.w[2] > 1) this.set([.5, .5, 1]); }
+  paint() {                                     // until the server's image arrives: the shown one, scaled
+    const [x0, y0, z0] = this.shown, [x1, y1, z1] = this.w, n = this.stage.clientWidth;
+    this.img.style.transform = this.two() || this.shown === this.w ? "" :
+      `translate(${(x0 - x1) * z1 * n}px, ${(y0 - y1) * z1 * n}px) scale(${z1 / z0})`;
+    this.tag.hidden = z1 === 1; this.tag.textContent = `× ${z1.toFixed(1)} ⟲`;
+  }
+  show(src, w) {                                // an image rendered with window w (the `win` of its request)
+    this.img.onload = () => { this.shown = w || [.5, .5, 1]; if (String(this.shown) === String(this.w)) this.shown = this.w; this.paint(); };
+    this.img.src = src;
+  }
+}
+
+// close-ups of where A's and B's strands meet: the server picks up to 4 places along the junction, each seen head-on
+class SeamPanel {
+  // opt: name (api), params(), jump({yaw, pitch, win}): show that view in the preview
+  constructor(el, opt) {
+    this.opt = opt; this.busy = false; this.again = false; this.on = false;
+    el.innerHTML = `<h3>接合部特寫<span class="grow"></span><label><input type="checkbox"> 標示來源（A / B 色）</label></h3>
+      <div class="seamgrid" style="display:grid;grid-template-columns:1fr 1fr;gap:4px"></div>
+      <div class="tools">倍率 <input type="range" min="2" max="10" step="1" value="4" style="width:140px"><span></span></div>
+      <div class="hint" style="color:var(--dim);font-size:12px;margin-top:6px">沿 A / B 髮根交界自動挑最多 4 處，從正對頭皮的方向看；髮色同預覽的「顏色」。
+        滑鼠停在圖上 = 標示來源，點一下 = 預覽跳到該處。</div><div class="stats"></div>`;
+    [this.mark, this.zoom] = el.querySelectorAll("input"); this.grid = el.querySelector(".seamgrid");
+    this.zv = el.querySelector(".tools span"); this.stats = el.querySelector(".stats");
+    this.stats.textContent = "尚未融合";
+    const lab = () => this.zv.textContent = "× " + this.zoom.value;
+    lab(); this.zoom.oninput = () => { lab(); this.refresh(); };
+    this.mark.onchange = () => { for (const f of this.grid.children) f.paint(false); };
+  }
+  fused(on = true) {                            // on = false: the shown result tab is empty
+    this.on = on; if (on) this.refresh(); else { this.grid.innerHTML = ""; this.stats.textContent = "尚未融合"; }
+  }
+  async refresh() {
+    if (!this.on) return;
+    if (this.busy) { this.again = true; return; }
+    this.busy = true; this.again = false;
+    try {
+      const q = this.opt.params(), r = await api(this.opt.name, {...q, seam_zoom: +this.zoom.value});
+      if (q.tab !== this.opt.params().tab) throw null;         // another result tab meanwhile
+      this.grid.innerHTML = "";
+      for (const c of r.views) {
+        const i = document.createElement("img");
+        i.style.cssText = "width:100%;display:block;cursor:pointer;user-select:none"; i.draggable = false;
+        i.title = `yaw ${c.yaw}° · pitch ${c.pitch}°`;
+        i.paint = hover => i.src = hover !== this.mark.checked ? c.marked : c.img;
+        i.onmouseenter = () => i.paint(true); i.onmouseleave = () => i.paint(false);
+        i.onclick = () => this.opt.jump(c);
+        i.paint(false); this.grid.appendChild(i);
+      }
+      this.stats.textContent = r.views.length ? `交界旁髮絲 ${r.n_seam} 根` : "沒有接合部（結果只有一個來源）";
+    } catch (e) { if (e) status(e.message, true); }
+    this.busy = false;
+    if (this.again) this.refresh();
+  }
+}
+
+// flow field on the scalp and its |div| (strokeapp/flow.py): tabs = the fused hair (computed after every fusion) / A / B alone
+class FlowPanel {
+  constructor(el, opt) {                        // opt: name (api), params()
+    this.opt = opt; this.busy = false; this.again = false; this.on = false; this.tab = "fused";
+    el.style.width = "calc(2 * var(--s) + 48px)";            // two panels wide
+    const im = "width:100%;display:block;background:#000;aspect-ratio:1";
+    el.innerHTML = `<h3>頭皮向量場與 |div| <span class="tabs"><button data-f="fused" class="on">融合結果</button><button data-f="a" disabled title="載入時的髮型 A，未融合">A</button><button data-f="b" disabled title="載入時的髮型 B，未融合">B</button></span><span class="grow"></span><span class="hint" style="font-weight:400;color:var(--dim);font-size:12px">上 = 額頭，下 = 後腦，左 = 照片的右側</span></h3>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <div><img style="${im}" alt=""><div style="color:var(--dim);font-size:12px;margin-top:4px">向量場：每格髮絲的平均方向（髮根 → 髮尾），顏色 = 來源（A / B 色），越短 = 方向越不一致或越垂直頭皮；白線 = A / B 交界</div></div>
+        <div><img style="${im}" alt=""><div style="color:var(--dim);font-size:12px;margin-top:4px">|div|：0 <span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,#000004,#51127c,#b73779,#fc8961,#fcfdbf)"></span> ≥ 1，越亮 = 流向越不連續（分線、髮旋、接不順的地方）；藍線 = A / B 交界</div></div>
+      </div><div class="stats"></div>`;
+    this.imgs = el.querySelectorAll("img"); this.stats = el.querySelector(".stats"); this.stats.textContent = "尚未融合";
+    this.tabs = el.querySelectorAll("[data-f]");
+    for (const b of this.tabs) b.onclick = () => {
+      this.tab = b.dataset.f; for (const x of this.tabs) x.classList.toggle("on", x === b); this.refresh();
+    };
+  }
+  fused(on = true) { this.on = on; if (this.tab === "fused") this.refresh(); }
+  loaded(a, b) {                                // which hairs are loaded (called after every load)
+    this.tabs[1].disabled = !a; this.tabs[2].disabled = !b; if (this.tab !== "fused") this.refresh();
+  }
+  async refresh() {
+    if (this.busy) { this.again = true; return; }
+    const tab = this.tab;
+    if (tab === "fused" && !this.on) {
+      for (const i of this.imgs) i.removeAttribute("src");
+      this.stats.textContent = "尚未融合"; return;
+    }
+    this.busy = true; this.again = false;
+    try {
+      const q = this.opt.params(), r = await api(this.opt.name, {...q, flow: tab}), s = r.stats;
+      if (tab !== this.tab || (tab === "fused" && q.tab !== this.opt.params().tab)) throw null;         // switched meanwhile: the next round shows the new tab
+      this.imgs[0].src = r.flow; this.imgs[1].src = r.div;
+      const t = (m, h) => m == null ? "—" : `平均 ${m.toFixed(3)}，> 0.3 的格子 ${(100 * h).toFixed(1)} %`;
+      this.stats.textContent = tab !== "fused" ? `髮型 ${tab.toUpperCase()} 整頭 |div| ${t(s.rest, s.rest_high)}\n${s.n} × ${s.n} 格 · 計算 ${s.ms} ms` : (s.seam_cells ? `交界格（${s.seam_cells} 格）|div| ${t(s.seam, s.seam_high)}\n` : "沒有 A / B 交界\n") +
+        `其他格 |div| ${t(s.rest, s.rest_high)}\n${s.n} × ${s.n} 格 · 計算 ${s.ms} ms`;
+    } catch (e) { if (e) status(e.message, true); }
+    this.busy = false;
+    if (this.again) this.refresh();
+  }
+}
+
+// the result once more on Perm's own head (only for results that went through Perm); follows the preview's angle, zoom,
+// colors and tab
+class PermHeadPanel {
+  constructor(el, opt) {                        // opt: name (api), params(), pz (the preview's PrevZoom), view()
+    this.el = el; this.opt = opt; this.busy = false; this.again = false; this.on = false; el.hidden = true;
+    el.innerHTML = `<h3><span title="拖曳旋轉、滾輪放大、Shift + 拖曳平移，與融合結果同步">融合結果（Perm 頭型）</span></h3>
+      <div class="stage"><img alt="" draggable="false" style="width:100%;height:100%;user-select:none;cursor:grab"></div>
+      <div class="hint" style="color:var(--dim);font-size:12px;margin-top:6px">同一頭髮絲，畫在 Perm 自己的頭部模型上（Perm 投影時用的對齊）。
+        角度、縮放、顏色、「髮型 / 後處理前 / 只看 A、B」都跟著「融合結果」面板；「頭皮 mask」時仍顯示髮型。</div>`;
+    this.img = el.querySelector("img");
+    this.pz = new PrevZoom(this.img, {view: opt.view}); opt.pz.link(this.pz);
+  }
+  fused(perm) { this.on = !!perm; this.el.hidden = !perm; this.refresh(); }
+  async refresh() {
+    if (!this.on) return;
+    if (this.busy) { this.again = true; return; }
+    this.busy = true; this.again = false;
+    try { const q = this.opt.params(), r = await api(this.opt.name, {...q, head: "perm"}); if (q.tab === this.opt.params().tab) this.pz.show(r.preview, q.win); }
+    catch (e) { status(e.message, true); }
+    this.busy = false;
+    if (this.again) this.refresh();
+  }
+}
+
+// the baseline of the 精修 menu (fusion.KUNG): its own fusion (strokeapp/kung.py), so no strand limit and no extra Gaussian mask
+const KUNG = "base(kung)", isKung = () => $("preset").value === KUNG;
+function syncPreset() { $("latent").disabled = isKung(); $("maxs").disabled = isKung() || $("preset").value === "none"; }
+function kungText(k) {
+  if (!k) return "";
+  const t = {diffusion: "DiffLocks 原始貼圖", encoded: "由髮絲編碼"};
+  return `\nbase(kung)：全部髮絲重新取樣解碼（上面的 A、B 根數依髮根在不在 mask 內計） · 潛在貼圖：底 = ${t[k.textures[0]]}、提供 = ${t[k.textures[1]]} · 混合帶 ${k.blended} 根 · 模糊後 mask 最大值 ${k.max_weight.toFixed(2)} · ` +
+    `穿過頭的髮絲 ${k.through_head} 根（原方法不修正） · ${(k.ms / 1000).toFixed(1)} s`;
+}
+
+// " · wisp ..." of a prediction's stats (live.Session.predict_multi with wisps), "" without
+function wispText(w) {
+  return w ? ` · wisp 投票（${w.n} 撮）：${w.selected} 撮選取，補進 ${w.added}、去掉 ${w.removed} 根` : "";
+}
+
+// result tabs: each keeps one fusion result (on the server, by tab id) and the settings it was made with; a fusion
+// replaces the result of the tab it was started in. Angle, zoom, colors and the kind of view are shared by all tabs.
+class ResultTabs {
+  // opt: page ("fusion" / "drag"), read() -> the settings of the controls, write(settings), enter(tab): show it,
+  // label(tab) -> short text, tip(tab) -> long text
+  constructor(el, opt) {
+    this.el = el; this.opt = opt; this.n = 0; this.tabs = [];
+    el.className = "rtabs"; this.cur = this.make(); this.render();
+  }
+  make() { const t = {id: Math.random().toString(36).slice(2), n: ++this.n, fused: false, used: {}}; this.tabs.push(t); return t; }
+  has(t) { return this.tabs.includes(t); }
+  select(t) {
+    if (t === this.cur) return;
+    this.cur.ctl = this.opt.read(); this.cur = t;
+    if (t.ctl) this.opt.write(t.ctl);
+    this.render(); this.opt.enter(t);
+  }
+  add() { if (this.tabs.length < ResultTabs.MAX) this.select(this.make()); }       // starts with the current settings
+  close(t) {
+    if (this.tabs.length < 2) return;
+    const i = this.tabs.indexOf(t); if (t === this.cur) this.select(this.tabs[i ? i - 1 : 1]);
+    this.tabs.splice(i, 1); this.render(); this.drop(t);
+  }
+  drop(t) { api("result_close", {page: this.opt.page, tab: t.id}).catch(() => {}); }
+  render() {
+    this.el.innerHTML = "";
+    const btn = (text, title, cls, f, to = this.el) => {
+      const b = document.createElement("button"); b.textContent = text; b.title = title; b.className = cls; b.onclick = f; to.appendChild(b); return b;
+    };
+    for (const t of this.tabs) {
+      const w = document.createElement("span"); w.className = "rtab" + (t === this.cur ? " on" : ""); this.el.appendChild(w);
+      btn(`${t.n} ${t.busy ? "⏳ " : ""}${t.fused ? this.opt.label(t) : "（空）"}`, t.fused ? this.opt.tip(t) : "還沒有結果：改設定後融合", "", () => this.select(t), w);
+      if (this.tabs.length > 1) btn("×", "關閉這個分頁", "x", () => this.close(t), w);
+    }
+    btn("＋", "開新分頁：保留目前的結果，用別的設定再融合一次來比較（最多 " + ResultTabs.MAX + " 個）", "add", () => this.add()).disabled = this.tabs.length >= ResultTabs.MAX;
+  }
+}
+ResultTabs.MAX = 6;             // = app.MAX_RESULTS
+{
+  const st = document.createElement("style"); document.head.appendChild(st);
+  st.textContent = `.rtabs { display:flex; flex-wrap:wrap; gap:4px; margin:0 0 6px; }
+    .rtab { display:inline-flex; max-width:100%; border:1px solid var(--line); border-radius:5px; background:#2a2d35; overflow:hidden; }
+    .rtab.on { border-color:var(--acc); } .rtab.on button:first-child { color:var(--acc); }
+    .rtab button { border:0; background:none; padding:2px 7px; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .rtab button.x { padding:2px 6px 2px 0; color:var(--dim); flex:none; } .rtab button.x:hover { color:var(--fg); }
+    .rtabs .add { padding:2px 9px; font-size:12px; }`;
+}
