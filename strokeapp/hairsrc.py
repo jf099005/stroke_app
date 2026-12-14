@@ -37,6 +37,7 @@ ROOTS = {                                         # discover(): folders scanned 
     "recon real": os.path.join(RECON_DATA, "difflocks", "real"),
     "recon synth": os.path.join(RECON_DATA, "difflocks", "synth"),
     "haircs special": os.path.join(APP_DATA, "haircs_special"),  # HairCS braid / ponytail / bun (prep_haircs.py)
+    "haircs regular": os.path.join(APP_DATA, "haircs_regular"),  # HairCS loose hair: short / bob / shoulder / long (same)
     "user": os.path.join(APP_DATA, "hairs"),       # drop your own strand files / DiffLocks folders here
 }
 
