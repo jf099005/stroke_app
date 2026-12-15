@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>stroke highlight — drag fusion</title>
 <style>
-  :root { --s:min(440px, calc((100vw - 120px) / 4)); --bg:#15161a; --panel:#1f2127; --line:#30333b; --fg:#e6e6ea; --dim:#9a9ca6; --acc:#ffd84a; }
+  :root { --s:min(440px, calc((100vw - var(--side) - 152px) / 4)); --bg:#15161a; --panel:#1f2127; --line:#30333b; --fg:#e6e6ea; --dim:#9a9ca6; --acc:#ffd84a; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.4 system-ui, sans-serif; }
   header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 12px; background:var(--panel);
@@ -62,30 +62,42 @@
 </style>
 </head>
 <body>
-<header>
-  <b>拖曳融合</b><a href="/fusion">← 圈選融合</a><a href="/">單一髮型挑染</a>
-  <label>模型</label><select id="run"></select>
-  門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span> <button id="one" class="on" title="模型選到的髮絲在頭皮上分成好幾塊時，只留髮絲最多的一塊連續區域，其餘不選（在 Wisp 投票之後）。關掉就可以一次選好幾個區域">單一區域：開</button>
-  <label title="把整頭髮絲依形狀與位置分成一撮一撮（wisp；Strands2Cards 的方法：髮根 + PCA 16 維，k-means），最後的選取以撮為單位：一撮中過半的髮絲被模型選到就整撮選取，否則整撮不選。撮數越多、每撮越細">Wisp 投票</label><select id="wisps">
-    <option value="0">不使用</option><option value="300" selected>300 撮</option><option value="500">500 撮</option><option value="1000">1000 撮</option><option value="2000">2000 撮</option><option value="4000">4000 撮</option></select>
-  <label title="fusion_refine preset；none 以外要按「融合」才跑（每頭 2 萬髮絲約 15 s）；base(kung) = 對照組：學姐論文的方法（img2hair_kung_mul2.py），用同一張 mask 在潛在貼圖上高斯混合後重新取樣、解碼全部髮絲；base(haircs) = 對照組：HairCS 論文 6.1 節，放置區域內 B 的導線換成移過來的 A 導線，刪掉與鄰居方向不合的，再由導線重新合成全部髮絲（4.4–4.5 節，約 40 s）；base(haircs-cut) = 不重新合成、沿用原髮絲（約 2 s）">精修</label><select id="preset"></select>
-  <label>精修髮絲上限</label><select id="maxs"><option value="20000">每頭 2 萬</option><option value="40000">每頭 4 萬</option><option value="0">全部（慢）</option></select>
-  <label title="後處理：用髮絲 VAE 的 encoder 把 A、B 投影到 latent 頭皮貼圖，以高斯模糊的融合 mask 混合 (1−M)·A + M·B，再用 decoder 解回 3D（同 NCKU_3D_hair_reconstruction/inference/img2hair_kung_mul2.py）。只改接縫兩側 2σ 內的髮絲，髮根不變；在精修之後、Perm 之前">Gaussian mask</label><select id="latent" title="σ = mask 模糊的程度（256 頭皮貼圖的格數）；越大過渡帶越寬">
-    <option value="">不套用</option><option value="3">σ 3</option><option value="6">σ 6</option><option value="9">σ 9（原程式）</option><option value="15">σ 15</option></select>
-  <label title="把融合（含精修）後的頭髮投影進 Perm 參數空間（θ 導引髮絲 + β 細節）再解碼（../perm，論文的擬合方式：貼圖擬合 → 只最佳化 θ → θ、β 一起）。髮根不變；捲髮會被撫平。只在按「融合」時跑">Perm</label><select id="perm">
-    <option value="">不投影</option><option value="200/800">投影 200 + 800 步（~1.5 分）</option>
-    <option value="300/2700">投影 300 + 2700 步（~4 分）</option><option value="1000/4000">論文設定 1000 + 4000 步（~6 分）</option><option value="1000/9000">repo 設定 1000 + 9000 步（~12 分）</option></select>
-  <select id="pband" disabled title="Perm 的結果用在哪些髮絲：接縫 N cm = 髮根離 A / B 交界 N / 2 cm 內完全用 Perm，到 N cm 漸變回原髮絲，更遠的不動（保留捲髮、辮子）。只換範圍時沿用上一次投影，不必重算">
-    <option value="1.5">接縫 1.5 cm</option><option value="3" selected>接縫 3 cm</option><option value="6">接縫 6 cm</option><option value="0">全部髮絲</option></select>
-  <label title="B 髮根在放置區域內的髮絲原本整根移除；開啟後，離開 A 之後還有夠長一段（≥ 5 cm 且 ≥ 全長 30 %）的保留下來：髮根留在原處，和 A 重疊的一段壓低、貼著頭皮從 A 底下穿出。在所有後處理之後做；對照組 base(…) 不適用">保留 B 被切髮絲</label><select id="rescue">
-    <option value="">不保留</option><option value="tuck">沒碰到 A 的部分全保留</option><option value="under">保留，A 一律在最上面</option></select>
-  <label title="把 A、B 被切斷的生長線（分線）接起來：新舊分線之間的 B 髮絲換邊，再讓接縫 3 cm 內 B 的髮根走向漸變成 A 的走向（不跨過分線）。A 完全不動，B 只改根部一段、髮尾不變（換邊的除外）。辮子、包頭不建議用；對照組 base(…) 不適用">生長線接續</label><select id="parting">
-    <option value="">不處理</option><option value="1">接續生長線與髮流</option></select>
-  <label><input id="auto" type="checkbox" checked> 放開後自動融合</label>
-  <button id="fuse" class="primary">融合</button>
+<aside class="side">
+  <div class="sb-top"><b>拖曳融合</b><a href="/fusion">← 圈選融合</a><a href="/">單一髮型挑染</a></div>
+
+  <h4>執行</h4>
+  <div class="f"><button id="fuse" class="primary wide">融合</button><label><input id="auto" type="checkbox" checked> 放開後自動融合</label></div>
   <span id="fprog" hidden><progress id="fbar" max="1" value="0"></progress><span id="ftxt"></span></span>
-  <span id="status">—</span>
-</header>
+  <div id="status">—</div>
+
+  <h4>融合結果（點選切換，右側即時顯示）</h4>
+  <div id="rtabs"></div>
+
+  <h4>選取</h4>
+  <div class="f"><label>模型</label><select id="run"></select></div>
+  <div id="selbox"></div>
+  <div class="f"><span class="lab">門檻</span><input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span></div>
+  <div class="f"><label title="把整頭髮絲依形狀與位置分成一撮一撮（wisp；Strands2Cards 的方法：髮根 + PCA 16 維，k-means），最後的選取以撮為單位：一撮中過半的髮絲被模型選到就整撮選取，否則整撮不選。撮數越多、每撮越細">Wisp 投票</label><select id="wisps">
+    <option value="0">不使用</option><option value="300" selected>300 撮</option><option value="500">500 撮</option><option value="1000">1000 撮</option><option value="2000">2000 撮</option><option value="4000">4000 撮</option></select></div>
+  <div class="f"><span class="lab"></span><button id="one" class="on" title="模型選到的髮絲在頭皮上分成好幾塊時，只留髮絲最多的一塊連續區域，其餘不選（在 Wisp 投票之後）。關掉就可以一次選好幾個區域">單一區域：開</button></div>
+
+  <h4>融合</h4>
+  <div class="f"><label title="fusion_refine preset；none 以外要按「融合」才跑（每頭 2 萬髮絲約 15 s）；base(kung) = 對照組：學姐論文的方法（img2hair_kung_mul2.py），用同一張 mask 在潛在貼圖上高斯混合後重新取樣、解碼全部髮絲；base(haircs) = 對照組：HairCS 論文 6.1 節，放置區域內 B 的導線換成移過來的 A 導線，刪掉與鄰居方向不合的，再由導線重新合成全部髮絲（4.4–4.5 節，約 40 s）；base(haircs-cut) = 不重新合成、沿用原髮絲（約 2 s）">精修</label><select id="preset"></select></div>
+  <div class="f"><label>精修髮絲上限</label><select id="maxs"><option value="20000">每頭 2 萬</option><option value="40000">每頭 4 萬</option><option value="0">全部（慢）</option></select></div>
+  <div class="f"><label title="B 髮根在放置區域內的髮絲原本整根移除；開啟後，離開 A 之後還有夠長一段（≥ 5 cm 且 ≥ 全長 30 %）的保留下來：髮根留在原處，和 A 重疊的一段壓低、貼著頭皮從 A 底下穿出。在所有後處理之後做；對照組 base(…) 不適用">保留 B 被切髮絲</label><select id="rescue">
+    <option value="">不保留</option><option value="tuck">沒碰到 A 的部分全保留</option><option value="under">保留，A 一律在最上面</option></select></div>
+  <div class="f"><label title="把 A、B 被切斷的生長線（分線）接起來：新舊分線之間的 B 髮絲換邊，再讓接縫 3 cm 內 B 的髮根走向漸變成 A 的走向（不跨過分線）。A 完全不動，B 只改根部一段、髮尾不變（換邊的除外）。辮子、包頭不建議用；對照組 base(…) 不適用">生長線接續</label><select id="parting">
+    <option value="">不處理</option><option value="1">接續生長線與髮流</option></select></div>
+
+  <h4>後處理</h4>
+  <div class="f"><label title="後處理：用髮絲 VAE 的 encoder 把 A、B 投影到 latent 頭皮貼圖，以高斯模糊的融合 mask 混合 (1−M)·A + M·B，再用 decoder 解回 3D（同 NCKU_3D_hair_reconstruction/inference/img2hair_kung_mul2.py）。只改接縫兩側 2σ 內的髮絲，髮根不變；在精修之後、Perm 之前">Gaussian mask</label><select id="latent" title="σ = mask 模糊的程度（256 頭皮貼圖的格數）；越大過渡帶越寬">
+    <option value="">不套用</option><option value="3">σ 3</option><option value="6">σ 6</option><option value="9">σ 9（原程式）</option><option value="15">σ 15</option></select></div>
+  <div class="f"><label title="把融合（含精修）後的頭髮投影進 Perm 參數空間（θ 導引髮絲 + β 細節）再解碼（../perm，論文的擬合方式：貼圖擬合 → 只最佳化 θ → θ、β 一起）。髮根不變；捲髮會被撫平。只在按「融合」時跑">Perm</label><select id="perm">
+    <option value="">不投影</option><option value="200/800">投影 200 + 800 步（~1.5 分）</option>
+    <option value="300/2700">投影 300 + 2700 步（~4 分）</option><option value="1000/4000">論文設定 1000 + 4000 步（~6 分）</option><option value="1000/9000">repo 設定 1000 + 9000 步（~12 分）</option></select></div>
+  <div class="f"><span class="lab"></span><select id="pband" disabled title="Perm 的結果用在哪些髮絲：接縫 N cm = 髮根離 A / B 交界 N / 2 cm 內完全用 Perm，到 N cm 漸變回原髮絲，更遠的不動（保留捲髮、辮子）。只換範圍時沿用上一次投影，不必重算">
+    <option value="1.5">接縫 1.5 cm</option><option value="3" selected>接縫 3 cm</option><option value="6">接縫 6 cm</option><option value="0">全部髮絲</option></select></div>
+</aside>
 <datalist id="speclist"></datalist>
 <main>
   <div class="col">
@@ -123,7 +135,7 @@
       <select id="orient" title="移過來的髮絲方向"><option value="keep">髮絲保持原方向（辮子仍往下垂）</option><option value="scalp">髮絲跟著頭皮轉（隨法向與旋轉）</option></select>
       B <input id="col_b" type="color" value="#f0a020">
     </div>
-    <div class="hint">在 A1、A2… 上圈選後，各區域以自己的顏色出現在頭皮上：拖曳它換位置，滾輪 / 滑桿旋轉。重疊處顯示最後融合的那個；白邊 = 目前編輯的區域。
+    <div class="hint">在 A1、A2… 上圈選後，各區域以自己的顏色出現在頭皮上：拖曳它換位置，滑桿旋轉。重疊處顯示最後融合的那個；白邊 = 目前編輯的區域。
       B 只保留所有放置區域以外的髮絲（B 色）。3D 頭模式下拖曳頭皮以外的地方可轉頭。</div>
     <div class="stats" id="sstats"></div>
   </section>
@@ -132,7 +144,6 @@
     <h3><span title="拖曳旋轉、滾輪放大、Shift + 拖曳平移">融合結果</span><span class="grow"></span>
       <span class="tabs" id="show"><button data-s="hair" class="on">髮型</button><button data-s="pre" id="show_pre" hidden title="Gaussian mask / Perm 之前（放置 / 精修的結果）">後處理前</button><button data-s="scalp" title="B 的頭皮：各區域放置的位置（區域的顏色）/ B 保留（B 色）">頭皮 mask</button><button data-s="a" disabled title="單獨看目前編輯的區域所載入的髮型（原樣，未融合）">只看 A</button><button data-s="b" disabled title="單獨看載入的髮型 B（原樣，未融合）">只看 B</button></span>
       <select id="scalp" title="頭皮 mask" style="display:none"><option value="mask">最終 mask（精修後）</option><option value="mask0">放置區域（精修前）</option></select></h3>
-    <div id="rtabs"></div>
     <div id="fbadge">尚未融合：先顯示 B 的頭皮與髮根區（在 A 圈選後才有結果）</div>
     <div class="stage"><img id="prev" alt="" draggable="false"></div>
     <div class="tools">
@@ -440,12 +451,6 @@ const sEnd = () => {
   sdrag = srot = null; sc.classList.remove("dragging");
 };
 sc.addEventListener("pointerup", sEnd); sc.addEventListener("pointercancel", sEnd);
-let wheelT = null;
-sc.addEventListener("wheel", e => {
-  e.preventDefault();
-  setDeg(cur.deg + (e.deltaY > 0 ? 5 : -5));
-  clearTimeout(wheelT); wheelT = setTimeout(() => { run(); }, 300);
-}, {passive: false});
 function setDeg(v) {
   cur.deg = Math.max(-180, Math.min(180, v)); $("deg").value = cur.deg; $("degv").textContent = cur.deg + "°";
   paint(); updateBadge();
@@ -467,7 +472,7 @@ $("col_b").addEventListener("input", colorChanged);
 // ---------------------------------------------------------------- fusion (one in flight, latest wins)
 let pendingManual = false, showMode = "hair", inflight = null, pendingRun = null, vInflight = false, vPending = false, shown = null;
 function params() {
-  return {tab: rt.cur.id, yaw: +$("yaw").value, pitch: +$("pitch").value, colors: $("colors").value, slot: cur.slot,
+  return {tab: rt.cur.id, yaw: +$("yaw").value, pitch: +$("pitch").value, colors: $("colors").value, slot: cur.slot, ...selParams(),
           cols: Object.fromEntries([...regions.map(r => [r.slot, r.color]), ["db", $("col_b").value]]), show: showMode, scalp: $("scalp").value, uni: $("uni").value, ...pz.params()};
 }
 const refineArgs = () => { const preset = $("preset").value; return {preset, max_strands: preset === "none" ? 0 : +$("maxs").value, latent: isBase() ? "" : $("latent").value, rescue: isBase() ? "" : $("rescue").value, parting: isBase() ? "" : $("parting").value, perm: $("perm").value, perm_band: $("perm").value ? $("pband").value : ""}; };
@@ -595,6 +600,8 @@ $("thr").oninput = () => $("thrv").textContent = (+$("thr").value).toFixed(2);
 $("thr").onchange = $("wisps").onchange = () => repredict();
 function repredict() { for (const r of regions) if (r.S.loaded && (r === cur || r.S.hasStroke || r.srcPx)) r.S.predict(); }        // model / threshold changed
 bindOneRegion(repredict);
+$("selbox").innerHTML = SEL_HTML;
+bindSel(() => { for (const r of regions) r.S.selChanged(); });
 // zoom of the preview and the close-ups of the junction (preview.js)
 const pz = new PrevZoom($("prev"), {view: () => view(), two: () => false});
 const ph = new PermHeadPanel($("permhead"), {name: "drag_view", params: params, pz, view: () => view()});

@@ -102,67 +102,115 @@ class SeamPanel {
   }
 }
 
-// flow field on the scalp and, as tabs of the second image, its |div| / the density of the roots / of the hair above the scalp
-// (strokeapp/flow.py); tabs of the panel = the fused hair (computed after every fusion) / A / B alone
+// flow field on the scalp and, as tabs of the second image, maps of the cells (strokeapp/flow.py): |div|, densities,
+// strand shape. Tabs of the panel = the fused hair (computed after every fusion) / A / B alone. The numbers of all three
+// (fused: junction and the rest; A, B: the whole hair) are kept in one table, so they can be compared.
 const FLOW_MAPS = {
   div: {name: "|div|", title: "流向不連續的程度", bar: "#000004,#51127c,#b73779,#fc8961,#fcfdbf", line: "藍線",
         text: "越亮 = 流向越不連續（分線、髮旋、接不順的地方）"},
-  roots: {name: "髮根密度", title: "每平方公分頭皮的髮根數", line: "白線", text: "每平方公分頭皮有幾根髮根；黑 = 頭皮邊緣、面積太小不計"},
-  above: {name: "上方頭髮密度", title: "頭皮上方經過的髮絲數（不論髮根在哪裡）", line: "白線", text: "每格頭皮正上方（沿法向 40 cm 內）經過的髮絲數，包含從別處垂過來的 ÷ 截面積"},
+  roots: {name: "髮根密度", unit: "根/cm²", d: 0, title: "每平方公分頭皮的髮根數", text: "每平方公分頭皮有幾根髮根；黑 = 頭皮邊緣、面積太小不計"},
+  above: {name: "上方頭髮密度", unit: "根/cm²", d: 0, title: "頭皮上方經過的髮絲數（不論髮根在哪裡）", text: "每格頭皮正上方（沿法向 40 cm 內）經過的髮絲數，包含從別處垂過來的 ÷ 截面積"},
+  curv: {name: "捲曲度", unit: "1/cm", d: 3, title: "平均曲率（Perm 的指標：相鄰 3 點外接圓半徑的倒數；每 5 mm 取一點）",
+         text: "髮根在這格的髮絲的平均曲率（中位數），越亮越捲；0.5 = 半徑 2 cm 的圈"},
+  length: {name: "長度", unit: "cm", d: 1, title: "髮絲長度", text: "髮根在這格的髮絲長度（中位數）"},
+  straight: {name: "弦長/弧長", unit: "", d: 2, title: "髮根到髮尾的直線距離 ÷ 髮絲長度：1 = 直，越小越捲或越彎",
+             text: "髮根到髮尾的直線距離 ÷ 髮絲長度（中位數）；1 = 直，越暗越捲 / 越彎"},
 };
 class FlowPanel {
   constructor(el, opt) {                        // opt: name (api), params()
     this.opt = opt; this.busy = false; this.again = false; this.on = false; this.tab = "fused";
     el.style.width = "calc(2 * var(--s) + 48px)";            // two panels wide
     const im = "width:100%;display:block;background:#000;aspect-ratio:1";
-    el.innerHTML = `<h3>頭皮向量場 / 密度 <span class="tabs"><button data-f="fused" class="on">融合結果</button><button data-f="a" disabled title="載入時的髮型 A，未融合">A</button><button data-f="b" disabled title="載入時的髮型 B，未融合">B</button></span><span class="grow"></span><span class="hint" style="font-weight:400;color:var(--dim);font-size:12px">上 = 額頭，下 = 後腦，左 = 照片的右側</span></h3>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;align-items:center">
-        <div style="color:var(--dim)">向量場</div><div class="tabs">${Object.entries(FLOW_MAPS).map(([k, m]) => `<button data-m="${k}" title="${m.title}">${m.name}</button>`).join("")}</div>
-        <div><img style="${im}" alt=""><div style="color:var(--dim);font-size:12px;margin-top:4px">向量場：每格髮絲的平均方向（髮根 → 髮尾），顏色 = 來源（A / B 色），越短 = 方向越不一致或越垂直頭皮；白線 = A / B 交界</div></div>
-        <div><img style="${im}" alt=""><div class="mcap" style="color:var(--dim);font-size:12px;margin-top:4px"></div></div>
-      </div><div class="stats"></div>`;
-    this.imgs = el.querySelectorAll("img"); this.stats = el.querySelector(".stats"); this.stats.textContent = "尚未融合";
+    el.innerHTML = `<h3>頭皮向量場 / 指標 <span class="tabs"><button data-f="fused" class="on">融合結果</button><button data-f="a" disabled title="載入時的髮型 A，未融合">A</button><button data-f="b" disabled title="載入時的髮型 B，未融合">B</button></span><span class="grow"></span><span class="hint" style="font-weight:400;color:var(--dim);font-size:12px">上 = 額頭，下 = 後腦，左 = 照片的右側</span></h3>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;align-items:end">
+        <div style="color:var(--dim)">向量場</div><div class="tabs" style="white-space:normal">${Object.entries(FLOW_MAPS).map(([k, m]) => `<button data-m="${k}" title="${m.title}">${m.name}</button>`).join("")}</div>
+        <div><img style="${im}" alt=""></div><div><img style="${im}" alt=""></div>
+        <div style="color:var(--dim);font-size:12px;align-self:start">向量場：每格髮絲的平均方向（髮根 → 髮尾），顏色 = 來源（A / B 色），越短 = 方向越不一致或越垂直頭皮；白線 = A / B 交界</div>
+        <div class="mcap" style="color:var(--dim);font-size:12px;align-self:start"></div>
+      </div><table class="ftab"></table><div class="stats"></div>`;
+    this.imgs = el.querySelectorAll("img"); this.stats = el.querySelector(".stats"); this.table = el.querySelector(".ftab");
     this.tabs = el.querySelectorAll("[data-f]"); this.mcap = el.querySelector(".mcap"); this.maps = el.querySelectorAll("[data-m]");
-    this.res = null; this.map = "div";                        // the shown answer of the server: it has all three maps
+    this.res = null; this.map = "div";                        // the shown answer of the server: it has all the maps
+    this.nums = {};                                           // fused / a / b -> stats, for the table
     for (const b of this.maps) b.onclick = () => { this.map = b.dataset.m; this.paint(); };
-    this.paint();
     for (const b of this.tabs) b.onclick = () => {
       this.tab = b.dataset.f; for (const x of this.tabs) x.classList.toggle("on", x === b); this.refresh();
     };
+    this.paint();
   }
-  fused(on = true) { this.on = on; if (this.tab === "fused") this.refresh(); }
+  fused(on = true) { this.on = on; delete this.nums.fused; if (this.tab === "fused") this.refresh(); else { this.paintTable(); this.side(); } }
   loaded(a, b) {                                // which hairs are loaded (called after every load)
-    this.tabs[1].disabled = !a; this.tabs[2].disabled = !b; if (this.tab !== "fused") this.refresh();
+    this.tabs[1].disabled = !a; this.tabs[2].disabled = !b; delete this.nums.a; delete this.nums.b;
+    if (this.tab !== "fused") this.refresh(); else { this.paintTable(); this.side(); }
   }
+  label(f) { return [...this.tabs].find(b => b.dataset.f === f).textContent; }
   paint() {
     const k = this.map, m = FLOW_MAPS[k], r = this.res;
     for (const b of this.maps) b.classList.toggle("on", b.dataset.m === k);
-    const top = k === "div" ? " ≥ 1" : r ? ` ≥ ${+r.r[k].max.toPrecision(3)} 根/cm²` : " 多";
-    this.mcap.innerHTML = `${m.name}：0 <span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,${m.bar || "#440154,#3b528b,#21918c,#5ec962,#fde725"})"></span>${top}，${m.text}；${m.line} = A / B 交界`;
-    if (!r) { for (const i of this.imgs) i.removeAttribute("src"); this.stats.textContent = "尚未融合"; return; }
-    const s = r.r.stats, whole = r.name ? `髮型 ${r.name} 整頭` : "其他格";
-    this.imgs[0].src = r.r.flow; this.imgs[1].src = k === "div" ? r.r.div : r.r[k].img;
-    const t = (m, h) => m == null ? "—" : `平均 ${m.toFixed(3)}，> 0.3 的格子 ${(100 * h).toFixed(1)} %`, u = v => v == null ? "—" : `平均 ${v.toFixed(0)} 根/cm²`;
-    const [seam, rest] = k === "div" ? [t(s.seam, s.seam_high), t(s.rest, s.rest_high)] : s[k].map(u);
-    const ratio = k !== "div" && s[k][0] != null && s[k][1] ? `（其他格的 ${(100 * s[k][0] / s[k][1]).toFixed(0)} %）` : "";
-    this.stats.textContent = (r.name ? "" : s.seam_cells ? `交界格（${s.seam_cells} 格）${m.name} ${seam}${ratio}\n` : "沒有 A / B 交界\n") +
-      `${whole} ${m.name} ${rest}\n${s.n} × ${s.n} 格 · 計算 ${s.ms} ms`;
+    const sc = r && r.r[k], f = v => +v.toPrecision(3);
+    const ends = k === "div" ? ["0", "≥ 1"] : sc ? [f(sc.lo) + "", `≥ ${f(sc.hi)} ${m.unit}`] : ["低", "高"];
+    this.mcap.innerHTML = `${m.name}：${ends[0]} <span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,${m.bar || "#440154,#3b528b,#21918c,#5ec962,#fde725"})"></span> ${ends[1]}，${m.text}；${m.line || "白線"} = A / B 交界`;
+    if (r) { this.imgs[0].src = r.r.flow; this.imgs[1].src = k === "div" ? r.r.div : r.r[k].img; }
+    else for (const i of this.imgs) i.removeAttribute("src");
+    this.paintTable();
+    const s = r && r.r.stats;
+    this.stats.textContent = !r ? (this.tab === "fused" ? "尚未融合" : "") : `${s.n} × ${s.n} 格 · 計算 ${s.ms} ms` + (!r.name && !s.seam_cells ? " · 沒有 A / B 交界" : "");
+  }
+  paintTable() {
+    // rows: the fused hair's junction cells and the rest, A and B whole; columns: |div| = mean and the share of cells
+    // > 0.3; the other maps = the mean and the mean difference of 4-neighbor cells (across the junction on its row)
+    const k = this.map, m = FLOW_MAPS[k], N = this.nums, rows = [];
+    const num = (v, d, u = "") => v == null ? "—" : v.toFixed(d) + (u ? `<small> ${u}</small>` : "");
+    const val = (s, seam) => k === "div" ? [num(seam ? s.seam : s.rest, 3), s[seam ? "seam_high" : "rest_high"] == null ? "—" : num(100 * s[seam ? "seam_high" : "rest_high"], 1, "%")]
+                                         : [num(s[k][seam ? 0 : 1], m.d, m.unit), num(s.jump[k][seam ? 0 : 1], m.d, m.unit)];
+    if (N.fused) {
+      if (N.fused.seam_cells) rows.push({f: "fused", name: `融合結果 · 交界格<small>（${N.fused.seam_cells} 格）</small>`, v: val(N.fused, true), seam: true});
+      rows.push({f: "fused", name: N.fused.seam_cells ? "融合結果 · 其他格" : "融合結果（整頭）", v: val(N.fused, false)});
+    }
+    for (const f of ["a", "b"]) if (N[f]) rows.push({f, name: `${this.label(f)} 整頭（未融合）`, v: val(N[f], false)});
+    if (!rows.length) { this.table.innerHTML = ""; return; }
+    const head = k === "div" ? ["平均 |div|", "|div| &gt; 0.3 的格子"] : [`平均${m.name}`, "相鄰格平均差<small>（交界列 = 跨交界）</small>"];
+    // the junction worse than the rest of the same hair: marked (|div| higher; a map: a larger jump across it)
+    const worse = (i) => { const s = N.fused; if (!s || !s.seam_cells) return false;
+      return k === "div" ? (i ? s.seam_high > s.rest_high : s.seam > s.rest) : i === 1 && s.jump[k][0] > 1.5 * s.jump[k][1]; };
+    this.table.innerHTML = `<tr><th></th><th>${head[0]}</th><th>${head[1]}</th></tr>` + rows.map(r =>
+      `<tr class="${r.f === this.tab ? "cur" : ""}"><td>${r.name}</td>${r.v.map((v, i) => `<td class="v${r.seam && worse(i) ? " bad" : ""}">${v}</td>`).join("")}</tr>`).join("");
+  }
+  async side() {                                // the numbers of the tabs not shown, for the table (no images)
+    for (const f of ["fused", "a", "b"]) {
+      if (f === this.tab || this.nums[f] || (f === "fused" ? !this.on : this.tabs[f === "a" ? 1 : 2].disabled)) continue;
+      try {
+        const q = this.opt.params(), r = await api(this.opt.name, {...q, flow: f, stats_only: true});
+        if (f !== "fused" || q.tab === this.opt.params().tab) { this.nums[f] = r.stats; this.paintTable(); }
+      } catch (e) {}
+    }
   }
   async refresh() {
     if (this.busy) { this.again = true; return; }
     const tab = this.tab;
     if (tab === "fused" && !this.on) {
-      this.res = null; this.paint(); return;
+      this.res = null; this.paint(); this.side(); return;
     }
     this.busy = true; this.again = false;
     try {
       const q = this.opt.params(), r = await api(this.opt.name, {...q, flow: tab});
       if (tab !== this.tab || (tab === "fused" && q.tab !== this.opt.params().tab)) throw null;         // switched meanwhile: the next round shows the new tab
-      this.res = {r, name: tab === "fused" ? "" : [...this.tabs].find(b => b.dataset.f === tab).textContent}; this.paint();
+      this.nums[tab] = r.stats;
+      this.res = {r, name: tab === "fused" ? "" : this.label(tab)}; this.paint();
     } catch (e) { if (e) status(e.message, true); }
     this.busy = false;
-    if (this.again) this.refresh();
+    if (this.again) this.refresh(); else this.side();
   }
+}
+{
+  const st = document.createElement("style"); document.head.appendChild(st);
+  st.textContent = `.ftab { width:100%; border-collapse:collapse; margin-top:8px; }
+    .ftab th { text-align:right; font-weight:400; color:var(--dim); font-size:12px; padding:2px 8px; border-bottom:1px solid var(--line); }
+    .ftab th:first-child, .ftab td:first-child { text-align:left; }
+    .ftab td { padding:3px 8px; font-size:13px; border-bottom:1px solid var(--line); }
+    .ftab td.v { text-align:right; font:600 20px/1.2 ui-monospace, monospace; color:var(--fg); }
+    .ftab td.v small, .ftab td small { font-size:11px; font-weight:400; color:var(--dim); }
+    .ftab td.bad { color:#ffb02e; } .ftab tr.cur td:first-child { color:var(--acc); }`;
 }
 
 // the result once more on Perm's own head (only for results that went through Perm); follows the preview's angle, zoom,
@@ -221,6 +269,20 @@ function bindOneRegion(changed) {
     changed();
   };
 }
+// selection mode (#sel, #parts): net = the stroke network on the image drawn on; geo = drawn on the 3D hair itself, the strands
+// decided by direct projection + PCA partition (strokeapp/geosel.py), no network
+const selMode = () => ($("sel") && $("sel").value === "geo") ? "geo" : "net";
+const selParams = () => ({sel: selMode(), parts: +(($("parts") || {}).value || 512)});
+function bindSel(changed) {
+  const sync = () => { $("parts").disabled = selMode() !== "geo"; };
+  $("sel").onchange = () => { sync(); changed(); };
+  $("parts").onchange = () => { if (selMode() === "geo") changed(); };
+  sync();
+}
+function selText(st) {
+  return st && st.sel === "geo" && st.geo ? `3D 投影 + PCA ${st.geo.parts} 區 · 筆畫碰到 ${st.geo.hit} 根 · ${st.ms} ms` : `net ${st.ms_net} ms`;
+}
+const SEL_HTML = `<label title="模型（影像）：把畫筆畫的影像（照片 / 渲染）連同筆畫送進挑染模型判斷髮絲。3D 投影 + PCA 分區：圈選區直接顯示 3D 髮絲模型（各角度都是同一個模型的光柵化，融合也用同一個），不經模型：每個角度上看得到的髮絲依落在筆畫內的比例決定，被擋住的髮絲跟著它所在的 PCA 分區（依髮根與形狀遞迴二分）中看得到的髮絲走；不會選到筆畫正後方、但屬於別處的髮絲（例如後腦）">標記</label><select id="sel"><option value="net">模型（影像）</option><option value="geo">3D 投影 + PCA 分區</option></select><select id="parts" title="PCA 分區數：越多每區越細（約 髮絲數 / 分區數 根一區）"><option value="256">256 區</option><option value="512" selected>512 區</option><option value="1024">1024 區</option><option value="2048">2048 區</option></select>`;
 function regionText(g) {
   return g && g.dropped ? ` · 單一區域：${g.parts > 1 ? `${g.parts} 塊只留最大的一塊，` : ""}去掉 ${g.dropped} 根` : "";
 }
@@ -271,4 +333,42 @@ ResultTabs.MAX = 6;             // = app.MAX_RESULTS
     .rtab button { border:0; background:none; padding:2px 7px; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .rtab button.x { padding:2px 6px 2px 0; color:var(--dim); flex:none; } .rtab button.x:hover { color:var(--fg); }
     .rtabs .add { padding:2px 9px; font-size:12px; }`;
+}
+
+// left sidebar (all three pages): <aside class="side"> holds the settings, the fuse button / status and the result tabs;
+// fixed to the left, scrolls on its own, so the images stay in view while switching. --side = its width (0 when collapsed);
+// each page's --s (image size) subtracts it.
+{
+  const st = document.createElement("style"); document.head.appendChild(st);
+  st.textContent = `:root { --side:300px; } :root.sb-off { --side:0px; }
+    body { padding-left:var(--side); }
+    .side { position:fixed; left:0; top:0; bottom:0; width:var(--side); overflow-y:auto; overflow-x:hidden; z-index:5;
+            background:var(--panel); border-right:1px solid var(--line); padding:10px 12px 16px; }
+    :root.sb-off .side { display:none; }
+    .side .sb-top { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:baseline; margin-bottom:4px; }
+    .side .sb-top b { font-size:14px; flex-basis:100%; display:flex; } .side .sb-top b .grow { flex:1; }
+    .side .sb-top a { font-size:12px; color:var(--acc); }
+    .side h4 { margin:12px 0 6px; padding-top:8px; border-top:1px solid var(--line); font-size:12px; font-weight:600; color:var(--fg); }
+    .side label { color:var(--dim); }
+    .side .f { display:flex; gap:6px; align-items:center; margin-bottom:6px; min-width:0; }
+    .side .f > label:first-child, .side .f > .lab { flex:none; width:84px; color:var(--dim); }
+    .side .f > select, .side .f > input[type=text], .side .f > input[type=range] { flex:1; min-width:0; width:0; }
+    .side .f > .wide { flex:1; }
+    .side #selbox { display:flex; gap:6px; align-items:center; margin-bottom:6px; }
+    .side #selbox > label { flex:none; width:84px; }
+    .side #selbox > select { flex:1; min-width:0; width:0; } .side #selbox > #parts { flex:.7; }
+    .side #status { margin:6px 0 0; max-width:none; white-space:normal; overflow-wrap:anywhere; font-size:12px; }
+    .side #fprog { display:flex; flex-wrap:wrap; margin-top:6px; } .side #fprog[hidden] { display:none; } .side #fbar { width:100%; }
+    .side .rtabs { flex-direction:column; flex-wrap:nowrap; gap:4px; }
+    .side .rtab { display:flex; width:100%; } .side .rtab button:first-child { flex:1; min-width:0; text-align:left; padding:5px 8px; font-size:12px; }
+    .side .rtab button.x { padding:5px 8px; } .side .rtabs .add { align-self:flex-start; }
+    #sbtoggle { position:fixed; left:calc(var(--side) - 1px); top:8px; z-index:6; padding:2px 6px; border-radius:0 5px 5px 0; font-size:12px; }`;
+  const init = () => {
+    const b = document.createElement("button"); b.id = "sbtoggle"; document.body.appendChild(b);
+    const set = off => { document.documentElement.classList.toggle("sb-off", off); b.textContent = off ? "☰" : "⟨"; b.title = off ? "顯示設定欄" : "收起設定欄";
+                         try { localStorage.sbOff = off ? "1" : ""; } catch (e) {} };
+    b.onclick = () => { set(!document.documentElement.classList.contains("sb-off")); window.dispatchEvent(new Event("resize")); };
+    set(!!(window.localStorage && localStorage.sbOff));
+  };
+  if (document.body) init(); else document.addEventListener("DOMContentLoaded", init);
 }

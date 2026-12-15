@@ -1,5 +1,6 @@
 // One hair panel of the fusion pages (served at /slot.js): load a hair, circle a region on it from any view, the
-// stroke model marks the strands (POST /api/fusion_predict). Needs the page's globals $, api, status, fmtYaw, wrapYaw,
+// stroke model marks the strands (POST /api/fusion_predict); in the 3D mode (preview.js selMode() = geo) the hair is drawn
+// on its own 3D rasterization at every yaw and the strands are decided by projection + PCA parts (strokeapp/geosel.py). Needs the page's globals $, api, status, fmtYaw, wrapYaw,
 // fillSpecList, viewRuns, #run, #thr, #wisps and the panel <template id="tpl"> (fusion.html / drag.html).
 class Slot {
   constructor(slot, title, tint, hooks = {}) {
@@ -105,9 +106,12 @@ class Slot {
   viewInfo() {
     const y = this.dyaw, v = this.dviews[y], L = this.loaded || {};
     const notes = [];
-    if (y && v) notes.push({blender: "Blender 渲染", raster: "髮絲光柵化影像"}[v.src] || v.src);
-    if (y && !viewRuns.includes($("run").value)) notes.push("⚠ 目前模型只學過正面，請換多視角模型（SV_*）");
-    else if (Math.abs(y) > (L.train_yaw || 70)) notes.push(`⚠ 訓練視角只到 ±${L.train_yaw || 70}°，此角度結果僅供參考`);
+    if (selMode() === "geo") notes.push("3D 模型（直接投影 + PCA 分區，不經模型）");
+    else {
+      if (y && v) notes.push({blender: "Blender 渲染", raster: "髮絲光柵化影像"}[v.src] || v.src);
+      if (y && !viewRuns.includes($("run").value)) notes.push("⚠ 目前模型只學過正面，請換多視角模型（SV_*）");
+      else if (Math.abs(y) > (L.train_yaw || 70)) notes.push(`⚠ 訓練視角只到 ±${L.train_yaw || 70}°，此角度結果僅供參考`);
+    }
     this.dsrc.textContent = notes.join(" · ");
     this.dsrc.style.color = notes.some(n => n.startsWith("⚠")) ? "#ffb02e" : "";
     const other = this.drawnViews().filter(x => x !== y);
@@ -120,13 +124,15 @@ class Slot {
     this.dyawEl.value = y; this.dyawv.textContent = fmtYaw(y);
     for (const b of this.quick.children) b.classList.toggle("on", +b.dataset.y === y);
     this.redraw(); this.show(); this.viewInfo();
-    const have = (y === 0 || this.dviews[y]) && (!this.hasStroke || this.imgs.labels[y]) && (!(this.hooks.fused && this.hooks.fused()) || this.imgs.used[y]);
+    const geo = selMode() === "geo";
+    const have = ((y === 0 && !geo) || this.dviews[y]) && (!this.hasStroke || this.imgs.labels[y]) && (!(this.hooks.fused && this.hooks.fused()) || this.imgs.used[y]);
     if (have) return;
     status(`載入 ${this.L} 視角 ${fmtYaw(y)} ...（每個角度第一次約 1.5 s）`);
     try {
       const tab = this.hooks.tab && this.hooks.tab();          // the result tab whose used strands are shown
-      const r = await api("fusion_draw_view", {slot: this.slot, draw_yaw: y, tab});
-      if (y) this.dviews[y] = {img: r.img, src: r.src};
+      const r = await api("fusion_draw_view", {slot: this.slot, draw_yaw: y, tab, ...selParams()});
+      if (r.sel !== selMode()) return;                          // the mode was switched meanwhile
+      if (y || geo) this.dviews[y] = {img: r.img, src: r.src};
       if (r.labels) this.imgs.labels[y] = r.labels;
       if (r.used && tab === (this.hooks.tab && this.hooks.tab())) this.imgs.used[y] = r.used;
       if (this.dyaw === y) { this.show(); this.viewInfo(); status(`${this.L} 視角 ${fmtYaw(y)}`); }
@@ -180,7 +186,7 @@ class Slot {
   }
   changed() { if (this.hooks.changed) this.hooks.changed(); this.redraw(); this.viewInfo(); this.predict(); }
   show() {
-    const bg = this.dyaw ? (this.dviews[this.dyaw] || {}).img : (this.loaded && this.loaded.img);
+    const bg = (this.dyaw || selMode() === "geo") ? (this.dviews[this.dyaw] || {}).img : (this.loaded && this.loaded.img);
     const src = this.viewMode === "img" ? null : (this.imgs[this.viewMode] || {})[this.dyaw];
     this.base.src = src || bg || "";
   }
@@ -188,7 +194,7 @@ class Slot {
     const spec = this.spec.value.trim(); if (!spec) return;
     status(`loading ${this.L}: ${spec} ...（首次載入約數秒）`);
     try {
-      const r = await api("fusion_load", {slot: this.slot, spec, image: this.image.value.trim() || null, run: $("run").value});
+      const r = await api("fusion_load", {slot: this.slot, spec, image: this.image.value.trim() || null, run: $("run").value, ...selParams()});
       this.loaded = r; this.imgs = {labels: {}, used: {}}; this.undo = []; this.hasStroke = false;
       this.mask = this.masks[0] = this.masks[0] || this.maskOf(0); this.mctx = this.mask.getContext("2d");
       for (const y of Object.keys(this.masks)) if (+y) delete this.masks[y];
@@ -201,12 +207,20 @@ class Slot {
       }
       for (const b of this.quick.children) b.classList.toggle("on", +b.dataset.y === 0);
       this.redraw(); this.show(); this.viewInfo();
+      if (selMode() === "geo") this.setView(0);                 // the 3D hair to draw on
       this.el.querySelector(".hairname").textContent = `${r.name} · ${r.n_strands} strands`;
       this.statsEl.textContent = r.root_uv ? "" : "（無 root_uv：只能用「直接」融合）";
       api("fusion_list").then(fillSpecList).catch(() => {});
       if (this.hooks.loaded) this.hooks.loaded(r);
       status(`loaded ${this.L}: ${r.name}`);
     } catch (e) { status(e.message, true); }
+  }
+  async selChanged() {             // #sel / #parts changed: other images to draw on, the strokes are kept (same cameras)
+    this.dviews = {}; this.imgs = {labels: {}, used: {}};
+    if (!this.loaded) return;
+    this.show(); this.viewInfo();
+    await this.setView(this.dyaw);
+    if (this.drawnViews().length || this.hasStroke) this.predict();
   }
   async predict() {
     if (!this.loaded) return;
@@ -216,7 +230,7 @@ class Slot {
       const strokes = {};
       for (const y of this.drawnViews()) strokes[y] = this.masks[y].toDataURL("image/png");
       if (!Object.keys(strokes).length) strokes[0] = this.masks[0].toDataURL("image/png");
-      const r = await api("fusion_predict", {slot: this.slot, strokes, draw_yaw: this.dyaw, threshold: +$("thr").value, wisps: +$("wisps").value, one_region: oneRegion()});
+      const r = await api("fusion_predict", {slot: this.slot, strokes, draw_yaw: this.dyaw, threshold: +$("thr").value, wisps: +$("wisps").value, one_region: oneRegion(), ...selParams()});
       this.imgs.labels = {0: r.labels};
       if (r.draw_yaw) this.imgs.labels[r.draw_yaw] = r.labels_view;
       this.imgs.used = {}; this.hasStroke = !r.stats.empty;
@@ -224,7 +238,7 @@ class Slot {
       this.show();
       const vs = r.stats.views || [];
       this.statsEl.textContent = r.stats.empty ? "（無筆畫）" :
-        `選到髮絲 ${(100 * r.stats.pred_frac).toFixed(1)} % · net ${r.stats.ms_net} ms` + wispText(r.stats.wisps) + regionText(r.stats.region) +
+        `選到髮絲 ${(100 * r.stats.pred_frac).toFixed(1)} % · ${selText(r.stats)}` + wispText(r.stats.wisps) + regionText(r.stats.region) +
         (vs.length > 1 || (vs.length && vs[0] !== 0) ? ` · 筆畫視角 ${vs.map(fmtYaw).join(", ")}` : "");
       if (this.dyaw !== r.draw_yaw) this.setView(this.dyaw);      // view changed meanwhile: its labels
       status("ok");

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>stroke highlight — live</title>
 <style>
-  :root { --s:min(512px, calc((100vw - 96px) / 3)); --bg:#15161a; --panel:#1f2127; --line:#30333b; --fg:#e6e6ea; --dim:#9a9ca6; --acc:#ffd84a; }
+  :root { --s:min(512px, calc((100vw - var(--side) - 124px) / 3)); --bg:#15161a; --panel:#1f2127; --line:#30333b; --fg:#e6e6ea; --dim:#9a9ca6; --acc:#ffd84a; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.4 system-ui, sans-serif; }
   header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 12px; background:var(--panel);
@@ -14,7 +14,6 @@
            border-radius:5px; padding:4px 7px; font:inherit; }
   button { cursor:pointer; } button:hover { border-color:#666; } button.on { border-color:var(--acc); color:var(--acc); }
   button.primary { background:#3a3420; border-color:#776a2c; }
-  #spec { width:420px; } #image { width:220px; }
   main { display:flex; flex-wrap:wrap; gap:12px; padding:12px; align-items:flex-start; }
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px; width:calc(var(--s) + 18px); }
   .panel h3 { margin:0 0 6px; font-size:13px; font-weight:600; display:flex; gap:8px; align-items:center; }
@@ -34,20 +33,30 @@
 </style>
 </head>
 <body>
-<header>
-  <label>髮型檔</label>
-  <input id="spec" type="text" list="speclist" placeholder="DiffLocks 資料夾 / strands .npz / sample:&lt;id&gt;">
+<aside class="side">
+  <div class="sb-top"><b>單一髮型挑染</b><a href="/fusion">兩個髮型融合 →</a><a href="/drag">拖曳融合 →</a></div>
+  <div id="status">—</div>
+
+  <h4>髮型</h4>
+  <div class="f"><label>髮型檔</label><input id="spec" type="text" list="speclist" placeholder="DiffLocks 資料夾 / strands .npz / sample:&lt;id&gt;"></div>
   <datalist id="speclist"></datalist>
-  <button id="pick" title="從髮型資料夾挑選，或選最近使用的髮型">📂 選擇…</button>
-  <label>照片（無 crop.json 時）</label>
-  <input id="image" type="text" placeholder="/path/to/photo.jpg（選填）">
-  <button id="pickimg" title="從髮型資料夾挑選照片">📂</button>
-  <label>模型</label><select id="run"></select>
-  <button id="load" class="primary">載入</button>
-  <a href="/fusion" style="color:var(--acc)">兩個髮型融合 →</a>
-  <a href="/drag" style="color:var(--acc)">拖曳融合 →</a>
-  <span id="status">—</span>
-</header>
+  <div class="f"><span class="lab"></span><button id="pick" title="從髮型資料夾挑選，或選最近使用的髮型">📂 選擇…</button><button id="load" class="primary wide">載入</button></div>
+  <div class="f"><label title="無 crop.json 時">照片</label><input id="image" type="text" placeholder="/path/to/photo.jpg（選填）"><button id="pickimg" title="從髮型資料夾挑選照片">📂</button></div>
+  <div class="f"><label>模型</label><select id="run"></select></div>
+
+  <h4>選取</h4>
+  <div id="selbox"></div>
+  <div class="f"><span class="lab">門檻</span><input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span></div>
+  <div class="f"><label title="把整頭髮絲依形狀與位置分成一撮一撮（wisp；Strands2Cards 的方法：髮根 + PCA 16 維，k-means），最後的選取以撮為單位：一撮中過半的髮絲被模型選到就整撮選取，否則整撮不選。撮數越多、每撮越細">Wisp 投票</label><select id="wisps">
+    <option value="0">不使用</option><option value="300">300 撮</option><option value="500">500 撮</option><option value="1000">1000 撮</option><option value="2000" selected>2000 撮</option><option value="4000">4000 撮</option></select></div>
+  <div class="f"><span class="lab"></span><button id="one" title="模型選到的髮絲在頭皮上分成好幾塊時，只留髮絲最多的一塊連續區域，其餘不選（在 Wisp 投票之後）。挑染本來就常是很多條，所以這頁預設關">單一區域：關</button></div>
+  <div class="f"><span class="lab"></span><label><input id="live" type="checkbox" checked> 邊畫邊算</label></div>
+
+  <h4>上色</h4>
+  <div class="f"><span class="lab">挑染色</span><input id="color" type="color" value="#ff3399"></div>
+  <div class="f"><span class="lab">base 色</span><input id="base_on" type="checkbox" title="勾選以覆寫：預設取照片中頭髮的中位色"><input id="basecol" type="color" value="#5a3b28"></div>
+  <div class="f"><span class="lab">上色依據</span><select id="mode"><option value="strands">預測髮絲（3D 一致）</option><option value="2d">2D head</option></select></div>
+</aside>
 <main>
   <section class="panel">
     <h3>輸入：在頭髮上畫螢光筆 <span class="grow"></span><span id="hairname" style="color:var(--dim);font-weight:400"></span></h3>
@@ -69,14 +78,6 @@
       <button id="sim" title="資料集樣本的評估筆畫（固定 seed）">模擬筆畫</button>
       <button id="precise" title="顯示精確 mask 輪廓">GT mask</button>
     </div>
-    <div class="tools">
-      挑染色 <input id="color" type="color" value="#ff3399">
-      base 色 <input id="base_on" type="checkbox" title="勾選以覆寫：預設取照片中頭髮的中位色"><input id="basecol" type="color" value="#5a3b28">
-      <label><input id="live" type="checkbox" checked> 邊畫邊算</label>
-      門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span> <button id="one" title="模型選到的髮絲在頭皮上分成好幾塊時，只留髮絲最多的一塊連續區域，其餘不選（在 Wisp 投票之後）。挑染本來就常是很多條，所以這頁預設關">單一區域：關</button>
-  <label title="把整頭髮絲依形狀與位置分成一撮一撮（wisp；Strands2Cards 的方法：髮根 + PCA 16 維，k-means），最後的選取以撮為單位：一撮中過半的髮絲被模型選到就整撮選取，否則整撮不選。撮數越多、每撮越細">Wisp 投票</label><select id="wisps">
-    <option value="0">不使用</option><option value="300">300 撮</option><option value="500">500 撮</option><option value="1000">1000 撮</option><option value="2000" selected>2000 撮</option><option value="4000">4000 撮</option></select>
-    </div>
   </section>
 
   <section class="panel">
@@ -87,7 +88,6 @@
     </h3>
     <div class="stage"><img id="out" alt=""></div>
     <div class="tools">
-      上色依據 <select id="mode"><option value="strands">預測髮絲（3D 一致）</option><option value="2d">2D head</option></select>
       <button id="save">儲存結果</button>
     </div>
     <div id="stats"></div>
@@ -138,7 +138,7 @@ async function api(name, body) {
 function params() {
   return {color: $("color").value, base: $("base_on").checked ? $("basecol").value : null, mode: $("mode").value,
           yaw: +$("yaw").value, pitch: +$("pitch").value, threshold: +$("thr").value, wisps: +$("wisps").value, one_region: oneRegion(), gt: $("gt").checked,
-          show: showMode, draw_yaw: dyaw, ...pz.params()};
+          show: showMode, draw_yaw: dyaw, ...selParams(), ...pz.params()};
 }
 
 // ---------------------------------------------------------------- drawing
@@ -222,7 +222,7 @@ async function predict(force) {
     last = r; show(); pz.show(($("gt").checked && r.gt_preview) ? r.gt_preview : r.preview, q.win);
     const s = r.stats, f = v => (v == null || isNaN(v)) ? "–" : v.toFixed(3);
     $("stats").textContent = s.empty ? "（無筆畫）" :
-      `net ${s.ms_net} ms · total ${s.ms} ms · round trip ${Math.round(performance.now() - t0)} ms\n` +
+      `${selText(s)} · total ${s.ms} ms · round trip ${Math.round(performance.now() - t0)} ms\n` +
       `挑染髮絲 ${(100 * s.pred_frac).toFixed(1)} % · 正面挑染像素 ${s.front_hl_px}` + wispText(s.wisps) + regionText(s.region) +
       (s.views && (s.views.length > 1 || s.views[0] !== 0) ? ` · 筆畫視角 ${s.views.map(v => (v > 0 ? "+" : "") + v + "°").join(", ")}` : "") +
       (s.iou_all != null ? `\nvs GT：全部髮絲 IoU ${f(s.iou_all)} · 正面 2D IoU ${f(s.iou2d_front)}` : "");
@@ -248,9 +248,9 @@ async function view(restyle) {
 function show() {
   let src;
   if (tab === "ref") src = dyaw && dview ? dview.ref : (loaded && loaded.ref);
-  else if (tab === "labels_view" && !dyaw) src = last && last.labels;
+  else if (tab === "labels_view" && !dyaw && selMode() !== "geo") src = last && last.labels;
   else src = last && last[tab];
-  $("out").src = src || (dyaw && dview ? dview.img : (loaded ? loaded.img : ""));
+  $("out").src = src || (dview && (dyaw || selMode() === "geo") ? dview.img : (loaded ? loaded.img : ""));
 }
 function pushUndo() { undo.push([dyaw, mctx.getImageData(0, 0, 512, 512)]); if (undo.length > 40) undo.shift(); }
 function drawnViews() {
@@ -272,7 +272,7 @@ async function setDrawView(y) {
     const r = await api("draw_view", {...params(), draw_yaw: y});
     dyaw = y; dview = r; mask = maskOf(y); mctx = mask.getContext("2d"); preciseImg = null;
     $("base").src = r.img;
-    $("dsrc").textContent = {photo: "", blender: "Blender 渲染", raster: "光柵化影像（非訓練影像）"}[r.src] || r.src;
+    $("dsrc").textContent = {photo: "", blender: "Blender 渲染", raster: "光柵化影像（非訓練影像）", "3d": "3D 模型（直接投影 + PCA 分區，不經模型）"}[r.src] || r.src;
     if (r.labels_view && last) last.labels_view = r.labels_view;
     updateTint(); updateCount(); show();
     status(`繪製視角 ${y}°`);
@@ -291,6 +291,11 @@ $("size").oninput = () => $("sizev").textContent = $("size").value;
 $("thr").oninput = () => $("thrv").textContent = (+$("thr").value).toFixed(2);
 $("thr").onchange = $("wisps").onchange = () => predict(true);
 bindOneRegion(() => predict(true));
+$("selbox").innerHTML = SEL_HTML;
+bindSel(async () => {          // other images to draw on; the strokes are kept (the same cameras)
+  if (!loaded) return;
+  fillDyaw(); dview = null; await setDrawView(dyaw); predict(true);
+});
 $("tools").addEventListener("click", e => {
   if (!e.target.dataset.tool) return;
   tool = e.target.dataset.tool;
@@ -359,12 +364,10 @@ $("load").onclick = async () => {
     loaded = r; last = null; preciseImg = null; undo = [];
     for (const y of Object.keys(masks)) delete masks[y];
     dyaw = 0; dview = null; mask = maskOf(0); mctx = mask.getContext("2d");
-    const ds = $("dyaw"); ds.innerHTML = '<option value="0">正面（照片）</option>';
-    const bl = r.blender_yaws || [], fmt = y => (y > 0 ? "+" : "") + y + "°";
-    for (const y of bl) ds.add(new Option(`${fmt(y)}（Blender）`, y));
-    for (let y = -75; y <= 75; y += 15) if (y && !bl.includes(y)) ds.add(new Option(`${fmt(y)}（光柵）`, y));
+    fillDyaw();
     $("dsrc").textContent = ""; $("dcount").textContent = "";
     $("base").src = r.img; $("out").src = r.img; mctx.clearRect(0, 0, 512, 512); updateTint();
+    if (selMode() === "geo") await setDrawView(0);           // the 3D hair to draw on
     $("hairname").textContent = `${r.name} · ${r.n_strands} strands`;
     $("sim").disabled = !r.sim; $("precise").disabled = !r.sim;
     $("gt").disabled = !r.has_gt; $("stats").textContent = "";
@@ -382,6 +385,15 @@ $("pick").onclick = async () => {
   $("spec").value = r.spec; $("image").value = r.image || ""; $("load").onclick();
 };
 $("pickimg").onclick = async () => { const r = await openPicker({kind: "image"}); if (r) $("image").value = r.spec; };
+function fillDyaw() {                  // the drawing views of the mode: the network's (photo, Blender, raster up to ±75°) / the 3D hair all around
+  if (!loaded) return;
+  const ds = $("dyaw"), geo = selMode() === "geo", bl = geo ? [] : loaded.blender_yaws || [], fmt = y => (y > 0 ? "+" : "") + y + "°";
+  ds.innerHTML = `<option value="0">正面（${geo ? "3D" : "照片"}）</option>`;
+  for (const y of bl) ds.add(new Option(`${fmt(y)}（Blender）`, y));
+  for (let y = geo ? -165 : -75; y <= (geo ? 180 : 75); y += 15) if (y && !bl.includes(y)) ds.add(new Option(`${fmt(y)}（${geo ? "3D" : "光柵"}）`, y));
+  for (const y of drawnViews()) if (![...ds.options].some(o => +o.value === y)) ds.add(new Option(`${fmt(y)}（有筆畫）`, y));
+  ds.value = dyaw;
+}
 function fillSpecList(L) {             // recently used first, then the hair folders and the GT samples
   const dl = $("speclist"); dl.innerHTML = "";
   const add = (v, label) => { const o = document.createElement("option"); o.value = v; o.label = label; dl.appendChild(o); };

@@ -6,12 +6,16 @@ Same quantities as the research code, on the same scalp grid (n x n cells, each 
           where the flow is discontinuous: partings, whorls, a junction that does not match
     roots  strand roots in the cell per cm2 of scalp
     above  strands passing through the column above the cell (rooted there or not) per cm2 of its cross-section
+    curv / length / straight   shape of the strands rooted in the cell (median of the cell's strands, strand_shape):
+          mean curvature (1/cm; Perm's metric: 1 / the circumradius of 3 neighboring points, utils/metric.py, here on
+          points resampled every STEP of arc length so that it does not depend on the point count), length (cm),
+          chord / arc length (1 = straight)
 There vec and flux are two Python loops over the cells (~11 s for 100 k strands at n = 32); here one numba pass over the samples.
 
     r = compute(positions, n=32)     # dict(vec (n, n, 3) in the cell frame (t1, t2, normal), flux, ok, valid), (row, col)
     s = cell_sources(positions, source, r)                # which hair each cell's roots come from
     flow_rgb, div_rgb = images(r, s, [color_a, color_b])  # row 0 = forehead, as the app's scalp texture
-    d = densities(r, s)                                   # dict(roots=, above=) of dict(img, max = the color scale's end)
+    d = scalar_maps(r, s)                                 # {roots, above, curv, length, straight: dict(img, lo, hi = the color scale)}
 
 n = 32 is the research default. At 64 (1.7 s) neighboring cells of hair_algorithms' ScalpGrid are partly out of order, so
 the arrows would not be readable; the pages use 32.
@@ -29,6 +33,8 @@ BAND, MIN_PTS, SEG = 0.3, 3, 16          # edge_detect_flux_3d's band / min_pts;
 EDGE = 0.3                               # |div| above this = a discontinuity (the research's 2_stage / mask threshold)
 _NB = None
 _GRIDS, _AREAS = {}, {}
+STEP, MIN_SEG = 0.005, 3                 # m: curvature on points this far apart; strands shorter than MIN_SEG steps have none
+SCALAR = ("roots", "above", "curv", "length", "straight")
 MIN_AREA = 0.2                           # cells with less scalp under them than this share of their cross-section have no root density
 _LOCK = threading.Lock()
 
@@ -186,6 +192,57 @@ def compute(positions, n=32):
     out["roots"], out["above"] = np.full((n, n), np.nan), np.full((n, n), np.nan)               # per cm2; nan = no value
     out["roots"][valid] = np.where(area >= MIN_AREA * full, _in_cells(g, pos[:, 0].astype(np.float64)) / np.maximum(area, 1e-12) / 1e4, np.nan)
     out["above"][valid] = above / full / 1e4
+    out.update(_shape_maps(pos, out, g))
+    return out
+
+
+def strand_shape(positions, step=STEP):
+    """per strand: (mean curvature 1/m, length m, chord / length); curvature nan when shorter than MIN_SEG steps"""
+    P = np.asarray(positions, np.float64)
+    seg = np.linalg.norm(np.diff(P, axis=1), axis=-1)
+    s = np.concatenate([np.zeros((len(P), 1)), np.cumsum(seg, 1)], 1)
+    L = s[:, -1]
+    chord = np.linalg.norm(P[:, -1] - P[:, 0], axis=-1)
+    curv = np.full(len(P), np.nan)
+    order = np.argsort(L)
+    for i0 in range(0, len(P), 8192):                          # chunks of similar length: m points per strand
+        sl = order[i0:i0 + 8192]
+        m = int(np.ceil(L[sl].max() / step)) + 1
+        t = np.arange(m) * step                                 # resample every `step` of arc length
+        ok = t[None] <= L[sl, None]
+        sc = s[sl]
+        off = np.arange(len(sc))[:, None] * (L[sl].max() + 2 * step)            # all strands' arc lengths in one sorted array
+        j = np.searchsorted((sc + off).ravel(), (t[None] + off).ravel(), side="right").reshape(len(sc), m)
+        j = np.clip(j - np.arange(len(sc))[:, None] * P.shape[1] - 1, 0, P.shape[1] - 2)
+        s0, s1 = np.take_along_axis(s[sl], j, 1), np.take_along_axis(s[sl], j + 1, 1)
+        w = np.clip((t[None] - s0) / np.maximum(s1 - s0, 1e-12), 0, 1)[..., None]
+        Q = np.take_along_axis(P[sl], j[..., None], 1) * (1 - w) + np.take_along_axis(P[sl], j[..., None] + 1, 1) * w
+        a, b = Q[:, :-2] - Q[:, 2:], Q[:, 1:-1] - Q[:, 2:]        # utils/metric.py curvature
+        k = 2 * np.linalg.norm(np.cross(a, b), axis=-1) / (np.linalg.norm(a, axis=-1) * np.linalg.norm(b, axis=-1) * np.linalg.norm(a - b, axis=-1) + 1e-12)
+        v = ok[:, 2:]
+        n = v.sum(1)
+        curv[sl] = np.where(n >= MIN_SEG, (k * v).sum(1) / np.maximum(n, 1), np.nan)
+    return curv, L, chord / np.maximum(L, 1e-12)
+
+
+def _shape_maps(pos, r, g):
+    """curv (1/cm), length (cm), straight per cell: median over the strands rooted nearest to it (nan = no roots)"""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+    from hair_algorithms.update_contour.grid import uv_to_rc
+    v = r["valid"]
+    cell = cKDTree(uv_to_rc(g.grid_pos)[v]).query(pos[:, 0])[1]
+    out = {}
+    for k, x in zip(("curv", "length", "straight"), strand_shape(pos)):
+        x = x / 100 if k == "curv" else x * 100 if k == "length" else x
+        f = np.isfinite(x)
+        m = np.full(v.shape, np.nan)
+        if f.any():
+            idx = np.arange(int(v.sum()))
+            has = np.bincount(cell[f], minlength=len(idx)) > 0
+            med = np.asarray(ndimage.median(x[f], cell[f], idx), np.float64)
+            m[v] = np.where(has, med, np.nan)
+        out[k] = m
     return out
 
 
@@ -213,7 +270,8 @@ def _seam_edges(src):
 
 
 def stats(r, src):
-    """mean |div| and densities of the hair's cells and of the cells along the junction (a 4-neighbor from the other hair)"""
+    """mean |div| and the SCALAR maps over the hair's cells and over the cells along the junction (a 4-neighbor from the other
+    hair); jump[k] = mean |difference| of 4-neighbor cells [across the junction, of the same source]"""
     d, ok = np.abs(r["flux"]), r["ok"] & (src >= 0)
     seam = np.zeros_like(ok)
     for ax in (0, 1):
@@ -225,15 +283,22 @@ def stats(r, src):
         else:
             seam[:-1] |= x
             seam[1:] |= x
-    den = {}
-    for k in ("roots", "above"):
+    den, jump = {}, {}
+    for k in SCALAR:
         x, has = r[k], np.isfinite(r[k]) & (src >= 0)
         den[k] = [float(x[q].mean()) if q.any() else None for q in (has & seam, has & ~seam)]     # [junction, the rest]
+        dd = [[], []]
+        for a, b, sa, sb, ha, hb in ((x[:, :-1], x[:, 1:], src[:, :-1], src[:, 1:], has[:, :-1], has[:, 1:]),
+                                     (x[:-1], x[1:], src[:-1], src[1:], has[:-1], has[1:])):
+            q = ha & hb
+            dd[0].append(np.abs(a - b)[q & (sa != sb)])
+            dd[1].append(np.abs(a - b)[q & (sa == sb)])
+        jump[k] = [float(np.concatenate(d).mean()) if sum(map(len, d)) else None for d in dd]
     seam &= ok
     rest = ok & ~seam
     m = lambda q: float(d[q].mean()) if q.any() else None  # noqa: E731
     f = lambda q: float((d[q] > EDGE).mean()) if q.any() else None  # noqa: E731
-    return dict(n=r["n"], seam_cells=int(seam.sum()), seam=m(seam), rest=m(rest), seam_high=f(seam), rest_high=f(rest), **den)
+    return dict(n=r["n"], seam_cells=int(seam.sum()), seam=m(seam), rest=m(rest), seam_high=f(seam), rest_high=f(rest), jump=jump, **den)
 
 
 def images(r, src, cols, cell=28):
@@ -265,21 +330,27 @@ def images(r, src, cols, cell=28):
     return arr, div
 
 
-def densities(r, src, cell=28):
-    """roots and above as images like images()' |div| (viridis, black = no value) -> {name: dict(img, max)}; the color scale
-    ends at a round number, so that hairs of similar density get the same one"""
+# color scales of the SCALAR maps: None = from 0 to a round number above the hair's 98th percentile (hairs of similar
+# density get the same one), else fixed (lo, hi), so that hairs can be compared
+SCALES = dict(roots=None, above=None, curv=(0.0, 0.5), length=(0.0, 60.0), straight=(0.3, 1.0))
+
+
+def scalar_maps(r, src, cell=28):
+    """the SCALAR maps as images like images()' |div| (viridis, black = no value) -> {name: dict(img, lo, hi)}"""
     n, out = r["n"], {}
     up = lambda a: cv2.resize(a, (n * cell, n * cell), interpolation=cv2.INTER_NEAREST)  # noqa: E731
     hull, _ = cv2.findContours(up(r["valid"].astype(np.uint8)), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    for k in ("roots", "above"):
+    for k in SCALAR:
         x, has = r[k], np.isfinite(r[k])
-        p = max(float(np.percentile(x[has], 98)) if has.any() else 0.0, 1e-6)
-        e = 10.0 ** np.floor(np.log10(p))
-        top = next(m * e for m in (1, 1.5, 2, 3, 5, 7, 10) if m * e >= p * 0.999)
-        im = cv2.applyColorMap((np.clip(np.nan_to_num(x) / top, 0, 1) * 255).astype(np.uint8), cv2.COLORMAP_VIRIDIS)[..., ::-1]
+        lo, top = SCALES[k] or (0.0, None)
+        if top is None:
+            p = max(float(np.percentile(x[has], 98)) if has.any() else 0.0, 1e-6)
+            e = 10.0 ** np.floor(np.log10(p))
+            top = next(m * e for m in (1, 1.5, 2, 3, 5, 7, 10) if m * e >= p * 0.999)
+        im = cv2.applyColorMap((np.clip((np.nan_to_num(x, nan=lo) - lo) / (top - lo), 0, 1) * 255).astype(np.uint8), cv2.COLORMAP_VIRIDIS)[..., ::-1]
         im = up(np.ascontiguousarray(np.where(has[..., None], im, 0).astype(np.uint8)))
         cv2.drawContours(im, hull, -1, (90, 90, 96), 1, cv2.LINE_AA)
         for a, b in _seam_edges(src):
             cv2.line(im, tuple(int(v) * cell for v in a), tuple(int(v) * cell for v in b), (255, 255, 255), 2)
-        out[k] = dict(img=im, max=float(top))
+        out[k] = dict(img=im, lo=float(lo), hi=float(top))
     return out

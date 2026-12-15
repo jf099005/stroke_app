@@ -210,6 +210,8 @@ class App:
         h = self.s.hair
         if int(q.get("wisps") or 0):                     # grouped now, so that the first stroke does not wait (~1 s)
             threading.Thread(target=self.s.wisp_ids, args=(int(q["wisps"]),), daemon=True).start()
+        if self._sel(q) == "geo":
+            threading.Thread(target=self.s.part_ids, args=(self._sel_args(q)["n_parts"],), daemon=True).start()
         add_recent(spec, image, h.name)
         return dict(name=h.name, info=h.info, img=b64img(h.img), ref=b64img(h.ref), has_gt=h.labels is not None,
                     root_uv=h.root_uv is not None, blender_yaws=self.s.blender_yaws(),
@@ -239,15 +241,24 @@ class App:
                 return r
         return None
 
+    @staticmethod
+    def _sel(q):
+        """how strokes select strands: net = the stroke network on the drawn image; geo = drawn on the 3D hair itself,
+        direct projection + PCA partition (strokeapp.geosel); q.parts = the number of parts"""
+        return "geo" if q.get("sel") == "geo" else "net"
+
+    def _sel_args(self, q):
+        return dict(sel=self._sel(q), n_parts=int(q.get("parts") or 512))
+
     def api_draw_view(self, q):
-        """the image to draw on at a yaw (live.Session.draw_view; the first call of a yaw ~1 s)"""
+        """the image to draw on at a yaw (live.Session.draw_view, or geo_view for sel = geo; the first call of a yaw ~1 s)"""
         if self.s is None:
             raise ValueError("load a hair first")
-        y = int(q.get("draw_yaw", 0))
-        v = self.s.draw_view(y)
+        y, sel = int(q.get("draw_yaw", 0)), self._sel(q)
+        v = self.s.stroke_view(y, sel)
         out = dict(img=b64img(v["img"]), src=v["src"], ref=b64img(v["ref"]) if v["ref"] is not None else None)
         if self.r is not None:
-            out["labels_view"] = b64img(self.s.labels_view(self.r, y))
+            out["labels_view"] = b64img(self.s.labels_view(self.r, y, sel))
         return out
 
     def api_sim_stroke(self, q):
@@ -276,8 +287,8 @@ class App:
         yaw, pitch = float(q.get("yaw", 0)), float(q.get("pitch", 0))
         out = dict(photo=b64img(s.photo(r, col, mode)), labels=b64img(s.labels_overlay(r)),
                    head=b64img(heat(r.get("hl2d"), r.get("hair2d"))))
-        if int(q.get("draw_yaw", 0)):
-            out["labels_view"] = b64img(s.labels_view(r, int(q["draw_yaw"])))
+        if int(q.get("draw_yaw", 0)) or self._sel(q) == "geo":
+            out["labels_view"] = b64img(s.labels_view(r, int(q.get("draw_yaw", 0)), self._sel(q)))
         if preview:
             out["preview"] = b64img(self._preview(q, r["lab"]))
             if q.get("gt") and s.hair.labels is not None:
@@ -307,7 +318,7 @@ class App:
         else:
             sts = {0: dataurl_mask(q["stroke"])}
         r = self.s.predict_multi(sts, float(q.get("threshold", 0.5)), int(q.get("wisps") or 0),
-                                 bool(q.get("one_region")))
+                                 bool(q.get("one_region")), **self._sel_args(q))
         self.r, self.strokes = r, sts
         self.stroke = sts.get(0, np.zeros((512, 512), bool))
         out = self._outputs(q, r)
@@ -335,11 +346,12 @@ class App:
         os.makedirs(od, exist_ok=True)
         col = hex_rgb(q.get("color", "#ff3399"))
         Image.fromarray(self.stroke.astype(np.uint8) * 255).save(os.path.join(od, "stroke.png"))
-        for y, st in self.strokes.items():          # strokes drawn on other views + the image they were drawn on
-            if y and st.any():
+        sel = r.get("sel", "net")
+        for y, st in self.strokes.items():          # strokes drawn on other views (geo: every view) + the image drawn on
+            if (y or sel == "geo") and st.any():
                 Image.fromarray(st.astype(np.uint8) * 255).save(os.path.join(od, f"stroke_yaw{y:+d}.png"))
-                Image.fromarray(s.draw_view(y)["img"]).save(os.path.join(od, f"input_yaw{y:+d}.png"))
-                Image.fromarray(s.labels_view(r, y)).save(os.path.join(od, f"labels_yaw{y:+d}.png"))
+                Image.fromarray(s.stroke_view(y, sel)["img"]).save(os.path.join(od, f"input_yaw{y:+d}.png"))
+                Image.fromarray(s.labels_view(r, y, sel)).save(os.path.join(od, f"labels_yaw{y:+d}.png"))
         Image.fromarray(s.hair.img).save(os.path.join(od, "input.png"))
         Image.fromarray(s.photo(r, col, q.get("mode", "strands"))).save(os.path.join(od, "photo_recolor.png"))
         Image.fromarray(s.labels_overlay(r)).save(os.path.join(od, "labels_front.png"))
@@ -352,7 +364,7 @@ class App:
                             hl2d=r["hl2d"] if r["hl2d"] is not None else np.zeros(0))
         json.dump(dict(spec=s.hair.spec, image=s.hair.info.get("image"), run=self.run, color=q.get("color"),
                        mode=q.get("mode"), stats=r["stats"], info=s.hair.info,
-                       stroke_views={str(y): s.draw_view(y)["src"] for y, st in self.strokes.items() if st.any()}), open(os.path.join(od, "meta.json"), "w"),
+                       sel=sel, stroke_views={str(y): s.stroke_view(y, sel)["src"] for y, st in self.strokes.items() if st.any()}), open(os.path.join(od, "meta.json"), "w"),
                   indent=1)
         self.say(f"saved {od}")
         return dict(dir=od)
@@ -397,7 +409,8 @@ class App:
         """keep z as the tab's result, with its inputs (_inputs); its other yaws are rendered in the background (~0.6 s each) until it is replaced or closed"""
         tab, R = str(q.get("tab")), self.results[page]
         z.update(page=page, views={}, jit=raster.strand_jitter(len(z["positions"])),
-                 args=dict(args, one_region=any(p["one_region"] for p in inputs["pred"] if p)), **inputs)
+                 args=dict(args, one_region=any(p["one_region"] for p in inputs["pred"] if p),
+                           sel=sorted({p.get("sel", "net") for p in inputs["pred"] if p})), **inputs)
         with self.vlock:
             R[tab] = z
             R.move_to_end(tab)
@@ -446,6 +459,8 @@ class App:
         add_recent(spec, image, h.name)
 
         def warm():                      # drawing views (side / back) in the background, ~1.5 s each the first time
+            if self._sel(q) == "geo":    # the 3D hair to draw on and its PCA parts first
+                s.geo_view(0), s.part_ids(self._sel_args(q)["n_parts"])
             for y in s.blender_yaws() + sorted(DRAW_YAWS, key=lambda y: (abs(y) % 90 != 0, abs(y))):
                 if self.fs.get(slot) is not s:
                     return
@@ -475,11 +490,11 @@ class App:
         return live.srgb_to_lin(np.float32(self._src_srgb(q, slot)))
 
     @staticmethod
-    def _overlay(s, lab, yaw):
-        """strand labels (S,) bool over the slot's drawing view at yaw (0 = the photo)"""
-        if int(yaw) == 0:
+    def _overlay(s, lab, yaw, sel="net"):
+        """strand labels (S,) bool over the slot's drawing view at yaw (0 = the photo; sel = geo: the 3D hair at every yaw)"""
+        if int(yaw) == 0 and sel != "geo":
             return s.labels_overlay(dict(Lf=s._labels_front(lab)))
-        return s.labels_view(dict(lab=lab), int(yaw))
+        return s.labels_view(dict(lab=lab), int(yaw), sel)
 
     def api_fusion_predict(self, q):
         """strokes {yaw: dataurl} drawn on the slot's drawing views (fusion_draw_view): one forward per view, strand
@@ -491,26 +506,26 @@ class App:
         else:
             sts = {0: dataurl_mask(q["stroke"])}
         r = s.predict_multi(sts, float(q.get("threshold", 0.5)), int(q.get("wisps") or 0),
-                            bool(q.get("one_region")))
+                            bool(q.get("one_region")), **self._sel_args(q))
         self.fr[slot], self.fst[slot] = r, {y: st for y, st in sts.items() if st.any()}
-        y = int(q.get("draw_yaw", 0))
-        return dict(slot=slot, labels=b64img(s.labels_overlay(r)), stats=r["stats"], draw_yaw=y,
-                    labels_view=b64img(self._overlay(s, r["lab"], y)) if y else None)
+        y, sel = int(q.get("draw_yaw", 0)), r["sel"]
+        return dict(slot=slot, labels=b64img(self._overlay(s, r["lab"], 0, sel)), stats=r["stats"], draw_yaw=y,
+                    labels_view=b64img(self._overlay(s, r["lab"], y, sel)) if y else None)
 
     def api_fusion_draw_view(self, q):
         """the image to draw on for a slot at a yaw, with the predicted labels / the strands the fusion used over it"""
         slot = q["slot"]
         s = self._fslot(slot)
-        y = int(q.get("draw_yaw", 0))
-        v = s.draw_view(y)
-        out = dict(slot=slot, draw_yaw=y, img=b64img(v["img"]), src=v["src"])
-        if slot in self.fr:
-            out["labels"] = b64img(self._overlay(s, self.fr[slot]["lab"], y))
+        y, sel = int(q.get("draw_yaw", 0)), self._sel(q)
+        v = s.stroke_view(y, sel)
+        out = dict(slot=slot, draw_yaw=y, img=b64img(v["img"]), src=v["src"], sel=sel)
+        if slot in self.fr and self.fr[slot].get("sel", "net") == sel:
+            out["labels"] = b64img(self._overlay(s, self.fr[slot]["lab"], y, sel))
         z = self._result("fusion" if slot in ("a", "b") else "drag", q)
         if z is not None and slot in z["slots"]:
             i = z["slots"].index(slot)
             if z["hairs"][i] is s:                           # (the tab may be of an earlier hair)
-                out["used"] = b64img(self._overlay(s, z["used"][i], y))
+                out["used"] = b64img(self._overlay(s, z["used"][i], y, sel))
         return out
 
     def _colors(self, q, z):
@@ -574,7 +589,7 @@ class App:
     def _flow(self, q, z, slots):
         """the scalp flow field of a fused hair and its |div| (strokeapp.flow; ~0.5-3 s once per result), q.show = pre:
         before Perm; q.flow = a / b: of that hair alone, as loaded (needs no fusion)
-        -> (arrow image, |div| image, stats, flow.compute's result, the density images: flow.densities)"""
+        -> (arrow image, |div| image, stats, flow.compute's result, the other maps: flow.scalar_maps)"""
         def run(P, source):
             t0 = time.time()
             r = flow.compute(P)
@@ -595,19 +610,21 @@ class App:
             r, src, ms = z[k]
             names = z["slots"]
         cols = [tuple(int(255 * v) for v in self._src_srgb(q, k)) for k in names]
-        return (*flow.images(r, src, cols), dict(flow.stats(r, src), ms=ms), r, flow.densities(r, src))
+        return (*flow.images(r, src, cols), dict(flow.stats(r, src), ms=ms), r, flow.scalar_maps(r, src))
 
     def _flow_out(self, q, z, slots):
         arr, div, st, _, den = self._flow(q, z, slots)
-        return dict(flow=b64img(arr), div=b64img(div), stats=st, **{k: dict(img=b64img(v["img"]), max=v["max"]) for k, v in den.items()})
+        if q.get("stats_only"):                    # (the panel's comparison table: the other hair's numbers)
+            return dict(stats=st)
+        return dict(flow=b64img(arr), div=b64img(div), stats=st, **{k: dict(v, img=b64img(v["img"])) for k, v in den.items()})
 
     def _save_flow(self, q, z, od):
         arr, div, st, r, den = self._flow(dict(q, show="hair", flow=None), z, None)
         Image.fromarray(arr).save(os.path.join(od, "flow.png"))
         Image.fromarray(div).save(os.path.join(od, "div.png"))
         for k, v in den.items():
-            Image.fromarray(v["img"]).save(os.path.join(od, f"density_{k}.png"))
-        np.savez_compressed(os.path.join(od, "flow.npz"), **{k: r[k] for k in ("vec", "flux", "ok", "valid", "roots", "above")})
+            Image.fromarray(v["img"]).save(os.path.join(od, f"{'density_' if k in ('roots', 'above') else 'shape_'}{k}.png"))
+        np.savez_compressed(os.path.join(od, "flow.npz"), **{k: r[k] for k in ("vec", "flux", "ok", "valid", *flow.SCALAR)})
         return st
 
     def api_fusion_flow(self, q):
@@ -740,8 +757,8 @@ class App:
             self.flock.release()
         # on each slot's drawing view: A's strands that are replaced / B's strands that are taken
         dy = q.get("draw_yaws") or {}
-        used_a = self._overlay(sa, z["used"][0], dy.get("a", 0))
-        used_b = self._overlay(sb, z["used"][1], dy.get("b", 0))
+        used_a = self._overlay(sa, z["used"][0], dy.get("a", 0), self._sel(q))
+        used_b = self._overlay(sb, z["used"][1], dy.get("b", 0), self._sel(q))
         out = dict(masks=b64img(fusion.mask_sheet(z), ".png"), used_a=b64img(used_a), used_b=b64img(used_b),
                    preview=b64img(self._fpreview(q, z)), stats=z["stats"])
         prog.finish()
@@ -773,8 +790,9 @@ class App:
                 for y, st in strokes.items():      # stroke per drawing view (+ the image drawn on, non-front)
                     sfx = f"_yaw{y:+d}" if y else ""
                     Image.fromarray(st.astype(np.uint8) * 255).save(os.path.join(od, f"stroke_{k}{sfx}.png"))
-                    if y:
-                        Image.fromarray(s.draw_view(y)["img"]).save(os.path.join(od, f"input_{k}{sfx}.png"))
+                    if y or pred.get("sel") == "geo":
+                        Image.fromarray(s.stroke_view(y, pred.get("sel", "net"))["img"]).save(
+                            os.path.join(od, f"input_{k}{sfx or '_3d'}.png"))
                 np.save(os.path.join(od, f"prob_{k}.npy"), pred["prob_raw"].astype(np.float16))
                 np.save(os.path.join(od, f"selected_{k}.npy"), pred["lab"])
         if z["mask"] is not None:
@@ -916,7 +934,8 @@ class App:
                          parting=part is not None)
         dy = q.get("draw_yaws") or {}
         out = dict(preview=b64img(self._dpreview(q, z)), stats=z["stats"],           # used: on each slot's drawing view
-                   used={k: b64img(self._overlay(s, u, dy.get(k, 0))) for k, s, u in zip(z["slots"], z["hairs"], z["used"])})
+                   used={k: b64img(self._overlay(s, u, dy.get(k, 0), "net" if k == "db" else self._sel(q)))      # B: its photo
+                         for k, s, u in zip(z["slots"], z["hairs"], z["used"])})
         prog.finish()
         return out
 
@@ -943,8 +962,9 @@ class App:
             for y, m in strokes.items():
                 sfx = f"_yaw{y:+d}" if y else ""
                 Image.fromarray(m.astype(np.uint8) * 255).save(os.path.join(od, f"stroke_{key}{sfx}.png"))
-                if y:
-                    Image.fromarray(sa.draw_view(y)["img"]).save(os.path.join(od, f"input_{key}{sfx}.png"))
+                if y or pred.get("sel") == "geo":
+                    Image.fromarray(sa.stroke_view(y, pred.get("sel", "net"))["img"]).save(
+                        os.path.join(od, f"input_{key}{sfx or '_3d'}.png"))
             np.save(os.path.join(od, f"prob_{key}.npy"), pred["prob_raw"].astype(np.float16))
             np.save(os.path.join(od, f"selected_{key}.npy"), pred["lab"])
             Image.fromarray(st["src"].astype(np.uint8) * 255).save(os.path.join(od, f"mask_{key}_source.png"))

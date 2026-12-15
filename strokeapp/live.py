@@ -26,7 +26,7 @@ import torch.nn.functional as F
 
 from recon import crop, geometry as geo, infer as rinf
 from stroke import dataset as sds, train as T, views as V
-from strokeapp import raster, region, wisps
+from strokeapp import geosel, raster, region, wisps
 
 HL_OVERLAY, BASE_OVERLAY = np.array([255, 30, 30]), np.array([30, 200, 60])
 
@@ -72,6 +72,7 @@ class Session:
         self.flow = None                          # (flow.compute, cell_sources, ms) of this hair (the app's flow panel)
         self.pviews = collections.OrderedDict()   # this hair alone on the fusion pages (centered on the head)
         self.dviews = {}                       # yaw -> drawing view (draw_view)
+        self.gviews = {}                       # yaw -> the 3D hair's rasterization to draw on (geo_view, sel = geo)
         self.pcache = {}                       # yaw -> (stroke key, network outputs) of the last predict_multi
         self.wcache, self.wlock = {}, threading.Lock()      # wisp count -> wisp id per strand (wisps.cluster)
         self._ruv = None
@@ -100,6 +101,14 @@ class Session:
         with self.wlock:
             if k not in self.wcache:
                 self.wcache[k] = wisps.cluster(self.hair.positions, k)
+            return self.wcache[k]
+
+    def part_ids(self, n):
+        """(S,) PCA partition of the strands into about n parts (geosel.pca_parts; computed once per n, ~1 s)"""
+        k = ("pca", int(n))
+        with self.wlock:
+            if k not in self.wcache:
+                self.wcache[k] = geosel.pca_parts(self.hair.positions, int(n))
             return self.wcache[k]
 
     def root_uv(self):
@@ -185,8 +194,7 @@ class Session:
             ref = np.asarray(Image.open(PV.vpath(self.hair.row, yaw, "_dyed.png")).convert("RGB"))
             src = "blender"
         else:
-            alb = np.broadcast_to(self.base_rgb, (len(P), 3)) * self.jit[:, None]
-            img = raster.shade(rv, alb.astype(np.float32), bg=(0, 0, 0), body_rgb=(0.85, 0.8, 0.8))
+            img = self._raster_img(rv)
             # outside the 512 render frame the training crops are black (the body is cut at the frame)
             (x0, y0), (x1, y1) = crop.to_crop(np.array([[0.0, 0.0], [geo.RES, geo.RES]]) - 0.5, crop.synth_box(), 512)
             img[: max(int(np.ceil(y0)), 0)] = 0
@@ -204,10 +212,32 @@ class Session:
             self.dviews[yaw] = v
         return v
 
-    def labels_view(self, r, yaw):
+    def _raster_img(self, rv):
+        """a strand rasterization in the photo's hair color, black background"""
+        alb = np.broadcast_to(self.base_rgb, (len(self.hair.positions), 3)) * self.jit[:, None]
+        return raster.shade(rv, alb.astype(np.float32), bg=(0, 0, 0), body_rgb=(0.85, 0.8, 0.8))
+
+    def geo_view(self, yaw):
+        """sel = geo: the 3D hair itself to draw on at yaw (also 0: not the photo), from the drawing views' orbit camera
+        (stroke.views.camera), dict(img, ids, src='3d'); the strokes are decided on its strand id map (geosel)"""
+        yaw = int(yaw)
+        with self.vlock:
+            v = self.gviews.get(yaw)
+        if v is None:
+            rv = raster.view(self.hair.positions, camera=V.camera(yaw))
+            v = dict(img=self._raster_img(rv), ids=rv["ids"], src="3d", ref=None)
+            with self.vlock:
+                self.gviews[yaw] = v
+        return v
+
+    def stroke_view(self, yaw, sel="net"):
+        """the image the strokes of yaw are drawn on in this selection mode"""
+        return self.geo_view(yaw) if sel == "geo" else self.draw_view(yaw)
+
+    def labels_view(self, r, yaw, sel="net"):
         """predicted labels over the drawing view's image (red = highlight, green = base)"""
-        v = self.draw_view(yaw)
-        if int(yaw) == 0:
+        v = self.stroke_view(yaw, sel)
+        if int(yaw) == 0 and sel != "geo":
             return self.labels_overlay(r)
         I = v["ids"]
         ov = v["img"].astype(np.float32).copy()
@@ -223,14 +253,16 @@ class Session:
     def predict(self, stroke, threshold=0.5):
         return self.predict_multi({0: stroke}, threshold)
 
-    def predict_multi(self, strokes, threshold=0.5, n_wisps=0, one_region=False):
+    def predict_multi(self, strokes, threshold=0.5, n_wisps=0, one_region=False, sel="net", n_parts=512):
         """strokes: {yaw: (H, W) bool} drawn on draw_view(yaw). Each non-empty view is one forward; a strand's
         probability is the max over the views (each stroke adds highlight). hl2d / hair2d: the front's if drawn,
         else the first view's.
         n_wisps > 0: the hair is grouped into that many wisps and the selection is decided per wisp, as the majority of
         its strands (wisps.vote); prob is then 0 / 1, prob_raw the network's
         one_region: after that, only one connected area of the scalp stays selected (region.one); prob is 0 elsewhere,
-        prob_all the one before that"""
+        prob_all the one before that
+        sel: net = the stroke network on the drawn images; geo = no network: strokes drawn on geo_view (the 3D hair), strands
+        decided by direct projection + PCA partition (geosel, n_parts parts); hl2d / hair2d are then None"""
         t0 = time.time()
         sts = {}
         for yaw, stroke in strokes.items():
@@ -242,7 +274,10 @@ class Session:
         if not sts:
             S = len(self.hair.positions)
             return dict(prob=np.zeros(S, np.float32), prob_all=np.zeros(S, np.float32), prob_raw=np.zeros(S, np.float32), lab=np.zeros(S, bool), one_region=bool(one_region), hl2d=None, hair2d=None,
-                        stats=dict(ms=0, pred_frac=0.0, empty=True))
+                        sel=sel, stats=dict(ms=0, pred_frac=0.0, empty=True, sel=sel))
+        if sel == "geo":
+            prob, gstats = geosel.score({y: (self.geo_view(y)["ids"], st) for y, st in sts.items()}, self.part_ids(n_parts))
+            return self._finish(prob, None, None, t0, threshold, n_wisps, one_region, sts, sel, gstats)
         p, hl2d, hair2d = None, None, None
         for yaw in sorted(sts, key=abs):
             # a view whose stroke did not change since the last call (same model) is not run again
@@ -259,8 +294,11 @@ class Session:
             p = pk if p is None else np.maximum(p, pk)
             if hl2d is None:
                 hl2d, hair2d = h2, hr2
+        return self._finish((p[self.pj] * self.pw).sum(1), hl2d, hair2d, t0, threshold, n_wisps, one_region, sts, sel)
+
+    def _finish(self, prob, hl2d, hair2d, t0, threshold, n_wisps, one_region, sts, sel, gstats=None):
+        """strand probabilities (S,) -> predict_multi's result: threshold, wisp vote, one region, front labels"""
         t1 = time.time()
-        prob = (p[self.pj] * self.pw).sum(1)
         lab, raw, wstats = prob >= threshold, prob, None
         if n_wisps:
             w = self.wisp_ids(n_wisps)
@@ -276,11 +314,12 @@ class Session:
         Lf = self._labels_front(lab)
         stats = dict(ms_net=round(1000 * (t1 - t0)), ms=round(1000 * (time.time() - t0)),
                      pred_frac=float(lab.mean()), front_hl_px=int((Lf == geo.HL).sum()), views=sorted(sts),
-                     wisps=wstats, region=rstats)
+                     wisps=wstats, region=rstats, sel=sel, geo=gstats)
         if self.hair.labels is not None:
             stats["iou_all"] = T.iou(lab, self.hair.labels)
             stats["iou2d_front"] = rinf.iou2d(Lf, self.gt_front)[0]
-        return dict(prob=prob, prob_all=pall, prob_raw=raw, lab=lab, one_region=bool(one_region), Lf=Lf, hl2d=hl2d, hair2d=hair2d, stats=stats)
+        return dict(prob=prob, prob_all=pall, prob_raw=raw, lab=lab, one_region=bool(one_region), Lf=Lf, hl2d=hl2d, hair2d=hair2d, sel=sel,
+                    stats=stats)
 
     # ---------------------------------------------------------------- outputs
     def mask2d(self, r, mode="strands"):
