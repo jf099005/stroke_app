@@ -1,13 +1,18 @@
-"""HairCS special hairstyles (braid / ponytail / bun / twintails / double bun) as app hair folders.
+"""HairCS hairstyles as app hair folders, in two sets (SETS):
+    special   braid / ponytail / bun / twintails / double bun   -> data/haircs_special/<type>_<number>
+    regular   loose hair: short / bob / shoulder / long         -> data/haircs_regular/<type>_<number>
 
-Source: HairCS/special_picks/difflocks/<name>.npz (key P (S, 64, 3) float16), already converted to the DiffLocks frame
-(scalp-first similarity + piecewise warp, roots on DiffLocks scalp.ply; see HairCS/alignment/convert_all.py).
+Source: HairCS/<set>_picks/difflocks/<name>.npz (key P (S, 64, 3) float16), in the DiffLocks frame (scalp-first similarity
++ piecewise warp, roots on DiffLocks scalp.ply; see HairCS/alignment/convert_all.py). Special: already converted. Regular
+(REGULAR, picked by hand from the previews of v0): what is missing is downloaded from Hugging Face (~18 MB each) and
+converted here with the same code.
 Each folder gets what hairsrc.load needs:
     strands.npz   positions (S, 256, 3) float16 (resampled by arc length: the model inputs index 256-point strands), root_uv (S, 2) scalp-texture (row, col) / 256, root_normal (S, 3)
     front.png     Blender mono render (stroke_highlight render_mono settings: optical_rgb, one base color)
     crop.json     synthetic = true, source = front.png  (hairsrc crops it with the synthetic box)
 
-    bash run.sh ... is not needed:  PYTHONPATH as run.sh, then  python -m strokeapp.prep_haircs [--only braid_00299] [--force]
+    bash run.sh ... is not needed:  PYTHONPATH as run.sh, then  python -m strokeapp.prep_haircs [--set regular]
+                                     [--only bob_00603] [--force]
 Resumable (a folder with crop.json is done). Renders on the GPU (~1-2 min each).
 """
 from __future__ import annotations
@@ -16,6 +21,7 @@ import argparse
 import glob
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -23,8 +29,13 @@ from scipy.spatial import cKDTree
 
 from strokeapp import hairsrc, raster
 
-SRC = "/media/kyh/新增磁碟區/P76154862/HairCS/special_picks"
-OUT = os.path.join(hairsrc.APP_DATA, "haircs_special")
+HAIRCS = "/media/kyh/新增磁碟區/P76154862/HairCS"
+SETS = {k: (os.path.join(HAIRCS, k + "_picks"), os.path.join(hairsrc.APP_DATA, "haircs_" + k)) for k in ("special", "regular")}
+REPO, REVISION = "HairCS2027/HairCS", "a3106aa0355026e1eefeb05b3755c127f9514408"      # Hugging Face dataset
+REGULAR = ("short_00586", "short_00773", "short_00997",           # choppy / swept up / fringe   (types: HairCS/label/v0.csv)
+           "bob_00603", "bob_00949", "bob_01013",                 # middle part / swept to one side / bangs
+           "shoulder_00074", "shoulder_00891", "shoulder_00930",  # straight / curly / bangs
+           "long_00249", "long_00316", "long_01025")              # very long straight / bangs / wavy
 BASE_RGB = (0.17, 0.104, 0.057)        # brown, a render_mono base color
 
 
@@ -91,19 +102,54 @@ def resample(P, n=256):
     return (1 - w) * P[r, j] + w * P[r, j + 1]
 
 
+def convert_regular(names):
+    """REGULAR hairs -> regular_picks/difflocks/<name>.npz: download if missing, then convert_all.py's conversion"""
+    dst = os.path.join(SETS["regular"][0], "difflocks")
+    todo = [n for n in names if not os.path.exists(os.path.join(dst, n + ".npz"))]
+    if not todo:
+        return
+    from huggingface_hub import hf_hub_download
+    src = {n: hf_hub_download(REPO, f"data/v0/{n.split('_')[-1]}.npz", repo_type="dataset", revision=REVISION, token=False,
+                              local_dir=os.path.join(HAIRCS, "subset_regular")) for n in todo}
+    sys.path.append(os.path.join(HAIRCS, "alignment"))
+    from postprocess_fast import Fast
+    from warp import Blend, Warp
+    wp = Warp(Blend())
+
+    class Converter(Fast):
+        def transform(self, P):
+            self.pre = wp(P)
+            return self.pre
+
+    conv = Converter()
+    os.makedirs(dst, exist_ok=True)
+    for n in todo:
+        P = np.load(src[n])["P"].astype(np.float64)
+        Q = conv(P)[0].astype(np.float16)
+        if not (np.isfinite(Q).all() and Q.shape == P.shape):
+            raise RuntimeError(f"{n}: conversion failed")
+        d = np.linalg.norm(Q - conv.pre, axis=2) * 1000              # moved by the root projection + push-out of the head
+        tmp = os.path.join(dst, n + ".tmp")
+        with open(tmp, "wb") as f:
+            np.savez_compressed(f, P=Q)
+        os.replace(tmp, os.path.join(dst, n + ".npz"))
+        print(f"{n}: converted, root moved max {d[:, 0].max():.1f} mm, points moved p99 {np.percentile(d, 99):.1f} mm", flush=True)
+
+
 def render_meta():
     """median DiffLocks hair radius (optical_rgb only reads hair_profile_radius)"""
     fs = sorted(glob.glob(os.path.join(hairsrc.DATASET, "generated_hairstyles", "*", "metadata.json")))[:200]
     return dict(hair_profile_radius=float(np.median([json.load(open(f))["hair_profile_radius"] for f in fs])))
 
 
-def prep_one(name, meta, force=False):
+def prep_one(name, meta, kind="special", force=False):
     from highlighting.generate_from_3D_models.strands_editing import pipeline as pl
-    d = os.path.join(OUT, name)
+    src, out = SETS[kind]
+    d = os.path.join(out, name)
     if os.path.exists(os.path.join(d, "crop.json")) and not force:
         return "done"
     os.makedirs(d, exist_ok=True)
-    P = np.load(os.path.join(SRC, "difflocks", name + ".npz"))["P"].astype(np.float64)
+    P = np.load(os.path.join(src, "difflocks", name + ".npz"))["P"].astype(np.float64)
     uv, nrm, dist = scalp_attrs(P[:, 0])
     P = resample(P).astype(np.float16)
     np.savez(os.path.join(d, "strands.npz"), positions=P, root_uv=uv, root_normal=nrm)
@@ -123,7 +169,7 @@ def prep_one(name, meta, force=False):
     if err:
         return "FAILED " + err
     json.dump(dict(source=os.path.join(d, "front.png"), synthetic=True, landmarks=None, n_strands=int(len(P)),
-                   origin="HairCS " + name + " (special_picks, DiffLocks frame)", base_rgb=BASE_RGB,
+                   origin="HairCS " + name + f" ({kind}_picks, DiffLocks frame)", base_rgb=BASE_RGB,
                    hair_radius=meta["hair_profile_radius"], root_dist_mm_max=round(float(dist.max()) * 1000, 2)),
               open(os.path.join(d, "crop.json"), "w"), indent=1)
     return f"ok {time.time() - t0:.0f} s, root->scalp max {dist.max() * 1000:.2f} mm"
@@ -132,14 +178,23 @@ def prep_one(name, meta, force=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--force", action="store_true", help="redo folders that are already done")
-    ap.add_argument("--only", default=None, help="comma-separated names (default: all in special_picks)")
+    ap.add_argument("--set", default="all", choices=["all", *SETS])
+    ap.add_argument("--only", default=None, help="comma-separated names (default: the whole set)")
     a = ap.parse_args()
-    names = a.only.split(",") if a.only else sorted(os.path.basename(f)[:-4]
-                                                    for f in glob.glob(os.path.join(SRC, "difflocks", "*.npz")))
+    only = a.only.split(",") if a.only else None
+    jobs = []
+    for kind in (SETS if a.set == "all" else [a.set]):
+        names = REGULAR if kind == "regular" else sorted(
+            os.path.basename(f)[:-4] for f in glob.glob(os.path.join(SETS[kind][0], "difflocks", "*.npz")))
+        jobs += [(kind, n) for n in names if only is None or n in only]
+    unknown = set(only or ()) - {n for _, n in jobs}
+    if unknown:
+        ap.error("unknown hairs: " + ", ".join(sorted(unknown)))
+    convert_regular([n for kind, n in jobs if kind == "regular"])
     meta = render_meta()
     print("hair radius", meta, flush=True)
-    for n in names:
-        print(n, prep_one(n, meta, a.force), flush=True)
+    for kind, n in jobs:
+        print(n, prep_one(n, meta, kind, a.force), flush=True)
 
 
 if __name__ == "__main__":

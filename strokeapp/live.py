@@ -26,7 +26,7 @@ import torch.nn.functional as F
 
 from recon import crop, geometry as geo, infer as rinf
 from stroke import dataset as sds, train as T, views as V
-from strokeapp import raster, wisps
+from strokeapp import raster, region, wisps
 
 HL_OVERLAY, BASE_OVERLAY = np.array([255, 30, 30]), np.array([30, 200, 60])
 
@@ -74,6 +74,7 @@ class Session:
         self.dviews = {}                       # yaw -> drawing view (draw_view)
         self.pcache = {}                       # yaw -> (stroke key, network outputs) of the last predict_multi
         self.wcache, self.wlock = {}, threading.Lock()      # wisp count -> wisp id per strand (wisps.cluster)
+        self._ruv = None
         self.front = self._front_ids()
         self.jit = raster.strand_jitter(len(P))
         self.base_rgb = self._base_color()
@@ -100,6 +101,16 @@ class Session:
             if k not in self.wcache:
                 self.wcache[k] = wisps.cluster(self.hair.positions, k)
             return self.wcache[k]
+
+    def root_uv(self):
+        """(S, 2) the strands' roots on the scalp texture; a strand file without root_uv: the closest scalp points"""
+        with self.wlock:
+            if self._ruv is None:
+                self._ruv = self.hair.root_uv
+                if self._ruv is None:
+                    from strokeapp import prep_haircs
+                    self._ruv = prep_haircs.scalp_attrs(self.hair.positions[:, 0].astype(np.float64))[0]
+            return self._ruv
 
     def warm(self, yaws=range(-180, 180, 15), pitches=(0,)):
         """fill the view cache in the background (each view ~0.6 s once)"""
@@ -212,12 +223,14 @@ class Session:
     def predict(self, stroke, threshold=0.5):
         return self.predict_multi({0: stroke}, threshold)
 
-    def predict_multi(self, strokes, threshold=0.5, n_wisps=0):
+    def predict_multi(self, strokes, threshold=0.5, n_wisps=0, one_region=False):
         """strokes: {yaw: (H, W) bool} drawn on draw_view(yaw). Each non-empty view is one forward; a strand's
         probability is the max over the views (each stroke adds highlight). hl2d / hair2d: the front's if drawn,
         else the first view's.
         n_wisps > 0: the hair is grouped into that many wisps and the selection is decided per wisp, as the majority of
-        its strands (wisps.vote); prob is then 0 / 1, prob_raw the network's"""
+        its strands (wisps.vote); prob is then 0 / 1, prob_raw the network's
+        one_region: after that, only one connected area of the scalp stays selected (region.one); prob is 0 elsewhere,
+        prob_all the one before that"""
         t0 = time.time()
         sts = {}
         for yaw, stroke in strokes.items():
@@ -228,7 +241,7 @@ class Session:
                 sts[int(yaw)] = st
         if not sts:
             S = len(self.hair.positions)
-            return dict(prob=np.zeros(S, np.float32), prob_raw=np.zeros(S, np.float32), lab=np.zeros(S, bool), hl2d=None, hair2d=None,
+            return dict(prob=np.zeros(S, np.float32), prob_all=np.zeros(S, np.float32), prob_raw=np.zeros(S, np.float32), lab=np.zeros(S, bool), one_region=bool(one_region), hl2d=None, hair2d=None,
                         stats=dict(ms=0, pred_frac=0.0, empty=True))
         p, hl2d, hair2d = None, None, None
         for yaw in sorted(sts, key=abs):
@@ -255,14 +268,19 @@ class Session:
             prob = lab.astype(np.float32)
             wstats = dict(n=int(w.max()) + 1, selected=int(len(np.unique(w[lab]))), added=int((lab & ~lab0).sum()),
                           removed=int((lab0 & ~lab).sum()), strands=int(lab0.sum()))
+        rstats, pall = None, prob
+        if one_region:
+            o = region.one(self.root_uv(), lab, prob)
+            lab, prob = lab & o["zone"], np.where(o["zone"], prob, 0.0).astype(np.float32)
+            rstats = dict(parts=o["parts"], dropped=o["dropped"])
         Lf = self._labels_front(lab)
         stats = dict(ms_net=round(1000 * (t1 - t0)), ms=round(1000 * (time.time() - t0)),
                      pred_frac=float(lab.mean()), front_hl_px=int((Lf == geo.HL).sum()), views=sorted(sts),
-                     wisps=wstats)
+                     wisps=wstats, region=rstats)
         if self.hair.labels is not None:
             stats["iou_all"] = T.iou(lab, self.hair.labels)
             stats["iou2d_front"] = rinf.iou2d(Lf, self.gt_front)[0]
-        return dict(prob=prob, prob_raw=raw, lab=lab, Lf=Lf, hl2d=hl2d, hair2d=hair2d, stats=stats)
+        return dict(prob=prob, prob_all=pall, prob_raw=raw, lab=lab, one_region=bool(one_region), Lf=Lf, hl2d=hl2d, hair2d=hair2d, stats=stats)
 
     # ---------------------------------------------------------------- outputs
     def mask2d(self, r, mode="strands"):

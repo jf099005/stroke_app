@@ -67,7 +67,7 @@
     <option value="300/2700">投影 300 + 2700 步（~4 分）</option><option value="1000/4000">論文設定 1000 + 4000 步（~6 分）</option><option value="1000/9000">repo 設定 1000 + 9000 步（~12 分）</option></select>
   <select id="pband" disabled title="Perm 的結果用在哪些髮絲：接縫 N cm = 髮根離 A / B 交界 N / 2 cm 內完全用 Perm，到 N cm 漸變回原髮絲，更遠的不動（保留捲髮、辮子）。只換範圍時沿用上一次投影，不必重算">
     <option value="1.5">接縫 1.5 cm</option><option value="3" selected>接縫 3 cm</option><option value="6">接縫 6 cm</option><option value="0">全部髮絲</option></select>
-  門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span>
+  門檻 <input id="thr" type="range" min="0.1" max="0.9" step="0.05" value="0.5"><span id="thrv">0.50</span> <button id="one" class="on" title="模型選到的髮絲在頭皮上分成好幾塊時，只留髮絲最多的一塊連續區域，其餘不選（在 Wisp 投票之後）。關掉就可以一次選好幾個區域">單一區域：開</button>
   <label title="把整頭髮絲依形狀與位置分成一撮一撮（wisp；Strands2Cards 的方法：髮根 + PCA 16 維，k-means），最後的選取以撮為單位：一撮中過半的髮絲被模型選到就整撮選取，否則整撮不選。撮數越多、每撮越細">Wisp 投票</label><select id="wisps">
     <option value="0">不使用</option><option value="300" selected>300 撮</option><option value="500">500 撮</option><option value="1000">1000 撮</option><option value="2000">2000 撮</option><option value="4000">4000 撮</option></select>
   <label><input id="auto" type="checkbox" checked> 畫完自動融合</label>
@@ -173,13 +173,13 @@ const optText = id => $(id).selectedOptions[0] ? $(id).selectedOptions[0].textCo
 function fsettings() {
   const preset = $("preset").value, combine = $("combine").value;
   return {preset, combine, combineText: optText("combine"), maxs: preset === "none" || BASES.includes(preset) || combine === "strands" ? null : +$("maxs").value,
-          maxsText: optText("maxs"), thr: +$("thr").value, run: $("run").value, strokeGen, wisps: +$("wisps").value,
+          maxsText: optText("maxs"), thr: +$("thr").value, run: $("run").value, strokeGen, wisps: +$("wisps").value, one: oneRegion(),
           latent: isBase() ? "" : $("latent").value, perm: $("perm").value && $("perm").value + "（" + optText("pband") + "）", permText: $("perm").value ? optText("perm") + "，" + optText("pband") : "不投影"};
 }
 function cfgText(c) {
   return `精修 <b>${c.preset}</b> · ${c.combineText}` + (c.maxs != null ? ` · ${c.maxsText}` : "") +
     (c.latent ? ` · Gaussian mask <b>σ ${c.latent}</b>` : "") + (c.perm ? ` · Perm <b>${c.perm}</b>` : "") +
-    ` · 門檻 ${c.thr.toFixed(2)}` + (c.wisps ? ` · wisp ${c.wisps} 撮` : "") + ` · 模型 ${c.run}`;
+    ` · 門檻 ${c.thr.toFixed(2)}` + (c.wisps ? ` · wisp ${c.wisps} 撮` : "") + (c.one ? " · 單一區域" : "") + ` · 模型 ${c.run}`;
 }
 function cfgDiff(c) {
   const now = fsettings(), d = [];
@@ -190,6 +190,7 @@ function cfgDiff(c) {
   if (now.perm !== c.perm) d.push(`Perm → <b>${now.permText}</b>`);
   if (now.thr !== c.thr) d.push(`門檻 ${c.thr.toFixed(2)} → <b>${now.thr.toFixed(2)}</b>`);
   if (now.wisps !== c.wisps) d.push(`Wisp 投票 → <b>${now.wisps ? now.wisps + " 撮" : "不使用"}</b>`);
+  if (now.one !== c.one) d.push(`單一區域 → <b>${now.one ? "開" : "關"}</b>`);
   if (now.run !== c.run) d.push(`模型 → <b>${now.run}</b>`);
   if (now.strokeGen !== c.strokeGen) d.push("<b>筆畫已改</b>");
   return d;
@@ -332,6 +333,7 @@ const rt = new ResultTabs($("rtabs"), {page: "fusion", enter: t => enterTab(t),
 $("fuse").onclick = () => fuse(true);
 $("thr").oninput = () => { $("thrv").textContent = (+$("thr").value).toFixed(2); updateBadge(); };
 $("thr").onchange = $("wisps").onchange = () => { updateBadge(); A.predict(); B.predict(); };
+bindOneRegion($("thr").onchange);
 $("combine").onchange = $("preset").onchange = () => { syncPreset(); updateBadge(); if ($("auto").checked) fuse(); };
 $("maxs").onchange = $("auto").onchange = $("pband").onchange = () => updateBadge();
 $("latent").onchange = () => $("perm").onchange();

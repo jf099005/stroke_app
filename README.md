@@ -36,7 +36,12 @@ bash run.sh --run proj --port 7870                            # 投影基準、�
     來自 HairCS gather 子集（`/media/kyh/新增磁碟區/P76154862/HairCS/special_picks`，已轉到 DiffLocks 座標）。
     髮絲依弧長從 64 點重採樣到 256 點，並補上 `root_uv` / `root_normal`（融合頁可用）；照片是 stroke_highlight 單色設定的
     Blender 正面渲染（棕色、DiffLocks 中位數髮絲半徑）。沒有 GT 挑染。`data/` 不在 git，重建用
-    `PYTHONPATH=<同 run.sh> python -m strokeapp.prep_haircs [--force]`（GPU，每個約 10 秒）。
+    `PYTHONPATH=<同 run.sh> python -m strokeapp.prep_haircs [--set special|regular] [--force]`（GPU，每個約 10 秒）。
+  - **HairCS 一般髮型**（清單分組 `haircs regular`，`data/haircs_regular/<類別>_<編號>`）：沒有綁起來的頭髮，HairCS v0 的四個類別各 3 個，
+    格式與照片同上：短髮 `short_*`（碎層次、上梳、瀏海）、鮑伯 `bob_*`（中分、側撥、瀏海）、及肩 `shoulder_*`（直、捲、瀏海）、
+    長髮 `long_*`（超長直、瀏海、波浪）。要增減就改 `prep_haircs.REGULAR`（類別看 `HairCS/label/v0.csv`）再跑上面的指令：
+    缺的檔案從 Hugging Face（`HairCS2027/HairCS`，每個約 18 MB）下載到 `HairCS/subset_regular`，用 `HairCS/alignment` 的程式轉到 DiffLocks 座標，
+    存到 `HairCS/regular_picks/difflocks`。
 - **模型**：`../stroke_highlight/data/runs/` 下有 `ckpt.pt` 的 run，或 `proj`（投影基準），可隨時切換。
 - **繪製視角**（輸入面板上方）：除了正面照片，也可以在其他角度畫筆畫（yaw -75..75°，相機 = stroke_highlight 訓練視角用的 orbit 相機）。
   每個角度各有一張筆畫，分別送進模型，髮絲機率取各角度的最大值（聯集：每個角度的筆畫都是「這裡要染」）；只重算筆畫有變的角度（每角度 ~0.15 s）。
@@ -44,6 +49,10 @@ bash run.sh --run proj --port 7870                            # 投影基準、�
   其他角度與其他髮型（標「光柵」）= 髮絲光柵化影像（照片的髮色，非訓練影像；5 個測試視角上 IoU 與 Blender 影像相近）。
   每個角度第一次 ~1.5 s。結果面板「視角標籤」= 繪製角度上的預測標籤。需要用視角資料訓練的模型（`SV_a` / `SV_b`）；`SL_s2` 只看過正面。
 - **畫筆畫**：筆刷或圈選筆刷（圈一圈，放開後自動填滿圈內，同融合頁）；筆刷邊畫邊算（每筆 ~0.1 s 網路 + ~25 ms 其他；同時只送一個請求、取最新筆畫）；橡皮擦 / 復原 / 清除。
+- **單一區域**（三頁都有，門檻旁的按鈕；融合、拖曳頁預設開，主頁預設關）：選到的髮絲在頭皮上分成好幾塊時，只留一塊連續區域，其餘不選（`strokeapp/region.py`，在 Wisp 投票之後）。
+  把選取依融合 mask 的算法畫到 256 頭皮貼圖（每格平均 ≥ 0.5、開閉運算），取 8 連通區塊中選到髮絲最多的一塊，加上離它 3 格內的髮絲；標籤、融合 mask、拖曳區域都用這個結果。
+  融合頁對第 1 階段 mask（髮絲抽樣後）再取最大一塊；融合 mask 用 A、B 合併（加權 / 平均）時，先用兩邊完整的選取合併、再取最大一塊（先各取一塊再合併，重疊處會變很小）。精修 preset 之後的 mask 不處理。狀態列列出原本幾塊、去掉幾根。
+  沒有 `root_uv` 的髮絲檔用髮根最近的頭皮點。主頁預設關是因為挑染本來就有很多條（12 個 GT 樣本各 8–54 塊，最大一塊只占 7–41 %），開了會刪掉大部分。
 - **Wisp 投票**（三頁都有，門檻旁的選單）：模型逐根判斷後，再以「撮」（wisp）為單位決定。整頭髮絲依 Strands2Cards（SA 2025）3.1 節分組：
   每根重取樣 100 點，特徵 = 髮根位置 3 維 + 其餘點相對髮根的 PCA 16 維，k-means（`strokeapp/wisps.py`；未做論文的離群髮絲剔除）。一撮中過半的髮絲被選到 → 整撮選取，
   否則（含剛好一半）整撮不選；重新上色、頭皮圖、融合 mask 與拖曳區域都用投票後的結果。每個髮型、每種撮數只分組一次（300 撮約 0.1–0.4 s、4000 撮約 1.5 s），同一髮型每次分組相同。
@@ -223,7 +232,7 @@ A 的髮型，把圈選區域換成 B 的頭髮。
 | 檔案 | 角色 |
 |---|---|
 | `hairsrc.py` | 髮型檔 → 模型輸入（髮絲、裁切圖、對齊、GT 若有） |
-| `prep_haircs.py` | HairCS 特殊髮型 → `data/haircs_special/`（256 點髮絲、root_uv、Blender 正面圖、crop.json） |
+| `prep_haircs.py` | HairCS 特殊 / 一般髮型 → `data/haircs_special/`、`data/haircs_regular/`（256 點髮絲、root_uv、Blender 正面圖、crop.json） |
 | `live.py` | 互動推論 session：每個髮型只算一次與筆畫無關的部分（髮絲取樣 / 投影 / 可見性、傳播權重、各視角髮絲 id 圖），每筆只跑網路；繪製視角（`draw_view`）與多角度筆畫（`predict_multi`） |
 | `raster.py` | 快速髮絲預覽（id 圖 + 著色，任意 yaw / pitch）；放大視窗（`view(win=)` / `zoom_view`）；接合部位置與視角（`seam_views`）；Perm 頭型（`view(head="perm")`）；無頭髮人頭 + 頭皮貼圖（`head_view` / `shade_head`） |
 | `fusion.py` | 兩個髮型融合：逐髮絲機率 → 頭皮貼圖 mask → scribble_fusion / fusion_refine（→ Perm 投影）；拖曳融合（`scalp_maps` 每格頭皮位置與座標系、`drag_run`） |
@@ -236,6 +245,7 @@ A 的髮型，把圈選區域換成 B 的頭髮。
 | `haircs.py` / `haircs_synth.py` | 對照組 base(haircs)：HairCS 6.1 節（頭皮語意區、導線替換、方向過濾）/ 4.4–4.5 節（wrapper relaxation、髮絲合成） |
 | `rescue.py` / `rescue_eval.py` | 拖曳融合：保留 B 髮根被切、其餘沒和 A 重疊的髮絲 / 各種做法的指標與渲染比較 |
 | `wisps.py` | 把髮絲分成 wisp（髮根 + PCA、k-means）與以 wisp 為單位的投票 |
+| `region.py` | 單一區域：選取只留頭皮上最大的一塊連通區域 |
 | `slot.js` | 融合頁與拖曳頁共用的髮型面板（載入、圈選、多視角筆畫） |
 | `flow.py` | 頭皮向量場、\|div\|、髮根密度與上方頭髮密度（`compute`）、每格來源與交界統計、各張圖 |
 | `preview.js` | 三個頁面共用：預覽的滾輪放大 / 平移（`PrevZoom`）；融合頁與拖曳頁的接合部特寫面板（`SeamPanel`）、結果分頁（`ResultTabs`）、Perm 頭型面板（`PermHeadPanel`）與向量場面板（`FlowPanel`） |
