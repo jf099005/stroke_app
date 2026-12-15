@@ -15,6 +15,11 @@ B's marked strands (works without root_uv).
 preset "base(kung)" = the baseline of img2hair_kung_mul2.py with the same mask (strokeapp.kung): the result's strands are
 all new, source = in the mask or not, r["mix"] (N,) = B's share of each strand, r["mask_soft"] its blurred mask.
 
+preset "base(haircs)" = the baseline of HairCS sec. 6.1 (strokeapp.haircs): run() replaces the whole semantic scalp regions that
+the mask covers (r["mask"] = those), drag_run() the placed region; all strands are synthesized again from the guides.
+preset "base(haircs-mask)" = base(haircs) on the drawn mask as it is, for a comparison on the same area (drag_run: the same as base(haircs)).
+preset "base(haircs-cut)" = the same without that synthesis: the input's own strands, except the regrown ones.
+
 latent (run / drag_run): after the combine / preset, the strands around the seam become a blend of both hairs in the
 strand VAE's latent space, weighted by the Gaussian-blurred mask (strokeapp.latent); sigma in texels, None = off.
 perm (run / drag_run): after that, the fused hair is projected into Perm's parameter space and decoded
@@ -35,7 +40,12 @@ WORKSPACE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 SCRIBBLE = os.path.join(WORKSPACE, "NCKU_3D_hair_reconstruction", "scribble_fusion")
 COMBINES = ("a", "weighted", "mean", "strands")
 KUNG = "base(kung)"               # the baseline: not a refine of the cut, its own fusion with the same mask (strokeapp.kung)
-PRESETS = ("none", "guard", "guard_slab1", "comb10_slab1", "comb20_slab1", KUNG)
+HAIRCS = "base(haircs)"           # the second baseline: template blending by scalp regions and guides (strokeapp.haircs)
+HAIRCS_CUT = "base(haircs-cut)"   # the same without its wrappers / strand synthesis: the strands stay the input's own
+HAIRCS_MASK = "base(haircs-mask)" # HAIRCS with the drawn mask itself as the region (not whole semantic regions)
+HAIRCSS = (HAIRCS, HAIRCS_MASK, HAIRCS_CUT)
+PRESETS = ("none", "guard", "guard_slab1", "comb10_slab1", "comb20_slab1", KUNG, *HAIRCSS)
+BASES = (KUNG, *HAIRCSS)           # their own fusion: no strand limit, refine, latent blend or rescue
 _FP = None
 _GRID = None
 _GLOCK = threading.Lock()
@@ -49,21 +59,23 @@ TIMING = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 # are only for a preset's very first run.
 STAGE_NAMES = dict(prep="機率貼圖", memb_a="A 髮絲→格點", memb_b="B 髮絲→格點", edges="交叉邊", fm="FM 精修",
                    comb="梳理", render="結果與預覽")
-STAGE_NAMES.update(kung_tex="A、B 潛在貼圖", kung="base(kung) 混合與解碼", latent="Gaussian mask（VAE）", perm_load="Perm 載入模型", perm_fit="Perm 貼圖擬合", perm_warm="Perm 投影（θ）",
+STAGE_NAMES.update(parting="生長線接續", kung_tex="A、B 潛在貼圖", kung="base(kung) 混合與解碼", haircs="base(haircs) 導線替換", haircs_wrap="base(haircs) wrapper relaxation", haircs_synth="base(haircs) 髮絲合成", latent="Gaussian mask（VAE）", perm_load="Perm 載入模型", perm_fit="Perm 貼圖擬合", perm_warm="Perm 投影（θ）",
                    perm_proj="Perm 投影（θ, β）", perm_dec="Perm 解碼")
-_DEFAULT_S = dict(prep=0.1, memb_a=4.8, memb_b=4.8, edges=2.8, fm=1.4, comb=1.2, render=0.1, latent=3.0, kung_tex=3.0, kung=5.0,
+_DEFAULT_S = dict(parting=4.0, prep=0.1, memb_a=4.8, memb_b=4.8, edges=2.8, fm=1.4, comb=1.2, render=0.1, latent=3.0, kung_tex=3.0, kung=5.0, haircs=3.0, haircs_wrap=28.0, haircs_synth=7.0,
                   perm_load=12.0, perm_fit=8.0, perm_dec=2.0)
 _PERM_STEP_S = 0.07          # one projection step at opt_strands = 10 k (4060 Ti), for a first estimate
 _DEFAULT_N, _EXP = 40000, 1.75
-_STAGE_EXP = dict(latent=1.0, kung_tex=0.0, kung=0.0, perm_load=0.0, perm_fit=1.0, perm_warm=0.0, perm_proj=0.0, perm_dec=1.0)   # perm: by steps, not N
+_STAGE_EXP = dict(latent=1.0, haircs=1.0, haircs_wrap=0.0, haircs_synth=1.0, kung_tex=0.0, kung=0.0, perm_load=0.0, perm_fit=1.0, perm_warm=0.0, perm_proj=0.0, perm_dec=1.0)   # perm: by steps, not N
 _KEEP = 8
 
 
-def _plan(preset, perm=None, latent=None):
+def _plan(preset, perm=None, latent=None, parting=False):
     if preset == "none":
         p = ["prep"]
     elif preset == KUNG:
         p, latent = ["prep", "kung_tex", "kung"], None
+    elif preset in HAIRCSS:
+        p, latent = ["prep", "haircs"] + (["haircs_wrap", "haircs_synth"] if preset != HAIRCS_CUT else []), None
     else:
         p = ["prep", "memb_a", "memb_b", "edges", "fm"] + (["comb"] if preset.startswith("comb") else [])
     if latent:
@@ -71,6 +83,8 @@ def _plan(preset, perm=None, latent=None):
     if perm is not None:                     # (perm_load, the first time only, is inserted when it begins)
         p += ["perm_fit"] + (["perm_warm"] if perm.get("warmup") else []) + (["perm_proj"] if perm.get("steps") else [])
         p += ["perm_dec"]
+    if parting and preset not in BASES:
+        p += ["parting"]
     return p + ["render"]
 
 
@@ -83,11 +97,15 @@ class Progress:
     """sequential stages of one fusion: a stage runs from its begin() to the next begin() / finish() (a stage begun
     again, e.g. the FM of a retention-guard rerun, just goes on); snapshot() gives the current stage, the fraction done
     and the estimated time left (learned durations x strand count, corrected by the time already spent)"""
-    def __init__(self, preset, n_strands=0, perm=None, latent=None):
+    def __init__(self, preset, n_strands=0, perm=None, latent=None, repeat=1, parting=False):
         """perm: the Perm options (strokeapp.perm.DEFAULTS merged) when the fused hair is projected into Perm after;
-        latent: the latent blend's sigma"""
+        latent: the latent blend's sigma; repeat > 1: that many fusions one after the other (strokeapp.chain: call step(k)
+        before each and step(None) before Perm / render), their stages are named "<k>:<stage>" """
         self.preset, self.n = timing_key(preset, perm), max(int(n_strands), 1)
-        self.plan = _plan(preset, perm, latent)
+        self.plan, self.repeat, self.k, self.ns = _plan(preset, perm, latent, parting), repeat, None, {}
+        if repeat > 1:
+            one = _plan(preset, None, latent, parting)[:-1]
+            self.plan = [f"{k}:{st}" for k in range(repeat) for st in one] + _plan("none", perm)[1:]
         self.perm = perm
         self.t0 = time.time()
         self.done = []                       # [(stage, seconds)]
@@ -105,7 +123,15 @@ class Progress:
         except (OSError, ValueError):
             return {}
 
+    def step(self, k):
+        self.k = k
+
+    def label(self, st):
+        k, _, st = st.rpartition(":")
+        return (f"區域 {int(k) + 1}/{self.repeat} " if k else "") + self.names.get(st, st)
+
     def expect(self, st):
+        st = st.rpartition(":")[2]
         h = [(n, s) for n, s in self.hist.get(st, []) if n > 0] or [(_DEFAULT_N, self._default(st))]
         d = [abs(np.log(n / self.n)) for n, _ in h]
         ex = _STAGE_EXP.get(st, _EXP)
@@ -123,9 +149,13 @@ class Progress:
         return _DEFAULT_S.get(st, 1.0)
 
     def set_n(self, n):
-        self.n = max(int(n), 1)
+        self.n = self.ns[self.k] = max(int(n), 1)
 
     def begin(self, st):
+        if self.k is not None:
+            if st == "render":                       # only once, at the end
+                return
+            st = f"{self.k}:{st}"
         with self.lock:
             if st == self.cur or self.finished:
                 return
@@ -149,7 +179,8 @@ class Progress:
         d = self._load()
         p = d.setdefault(self.preset, {})
         for st, sec in self.done:
-            p[st] = (p.get(st, []) + [[self.n, round(sec, 3)]])[-_KEEP:]
+            k, _, st = st.rpartition(":")
+            p[st] = (p.get(st, []) + [[self.ns.get(int(k), self.n) if k else self.n, round(sec, 3)]])[-_KEEP:]
         try:
             os.makedirs(os.path.dirname(TIMING), exist_ok=True)
             json.dump(d, open(TIMING, "w"), indent=1)
@@ -164,13 +195,13 @@ class Progress:
                 return dict(running=False, label="失敗" if self.error else "完成", frac=1.0, elapsed=round(el, 1),
                             eta=0.0, error=self.error)
             if self.n <= 1:                          # strand count not known yet (set_n)
-                return dict(running=True, stage=self.cur, label=self.names.get(self.cur, self.cur), step=1,
+                return dict(running=True, stage=self.cur, label=self.label(self.cur), step=1,
                             steps=len(self.plan), frac=0.0, elapsed=round(el, 1), eta=None, learned=bool(self.hist))
             names = {s for s, _ in self.done} | {self.cur}
             e, t = self.expect(self.cur), now - self.tcur
             left = max(e - t, 0.15 * t)          # overdue: take it as ~87 % done and keep counting
             left += sum(self.expect(s) for s in self.plan if s not in names)
-            return dict(running=True, stage=self.cur, label=self.names.get(self.cur, self.cur),
+            return dict(running=True, stage=self.cur, label=self.label(self.cur),
                         step=self.plan.index(self.cur) + 1, steps=len(self.plan), frac=el / max(el + left, 1e-6),
                         elapsed=round(el, 1), eta=round(left, 1), learned=bool(self.hist))
 
@@ -279,11 +310,11 @@ def run(hair_a, prob_a, hair_b, prob_b, combine="a", preset="none", threshold=0.
         raise ValueError(f"combine: one of {COMBINES}")
     if preset not in PRESETS:
         raise ValueError(f"preset: one of {PRESETS}")
-    base = preset == KUNG
+    base = preset in BASES
     if base:
         if combine == "strands":
-            raise ValueError("base(kung) blends with a scalp mask: combine = strands has none")
-        max_strands = latent = None                # its strands are resampled from the density; it has its own Gaussian mask
+            raise ValueError(f"{preset} needs a scalp mask: combine = strands has none")
+        max_strands = latent = None                # kung: strands resampled from the density, its own Gaussian mask
     hairs, probs = [hair_a, hair_b], [np.asarray(prob_a, np.float32), np.asarray(prob_b, np.float32)]
     if max_strands and combine != "strands":      # strands: no refine, no mask
         for i in range(2):
@@ -329,8 +360,16 @@ def run(hair_a, prob_a, hair_b, prob_b, combine="a", preset="none", threshold=0.
         ruv = np.concatenate([h.root_uv[k] for h, k in zip(hairs, keep)]).astype(np.float32)
         if mask is None:                    # strands: the result's mask = the source of most strands per root texel
             mask = f.combine([f.tex_prob(ruv, src.astype(np.float32))], region, r=0)[0]
-    kz = None
-    if base:
+    kz = hz = None
+    if preset in HAIRCSS:
+        from strokeapp import haircs
+        mask, rinfo = (mask0, {}) if preset == HAIRCS_MASK else haircs.rules(mask0, region)
+        hz = _haircs(hair_a.positions, hair_a.root_uv, hair_b.positions, hair_b.root_uv, mask, None, prog, log,
+                     full=preset != HAIRCS_CUT)
+        hz["info"].update(rinfo)
+        mask = mask & region
+        P, ruv, src, keep = hz["positions"], hz["root_uv"], hz["side"].astype(np.int8), [hz["keep_t"], hz["keep_c"]]
+    elif base:
         kz = _kung([lambda _, h=h: _ktexture(h) for h in hairs], mask, prog, log)
         P, ruv, src = kz["positions"], kz["root_uv"], kz["side"].astype(np.int8)
     if latent and not has_uv:
@@ -363,7 +402,7 @@ def run(hair_a, prob_a, hair_b, prob_b, combine="a", preset="none", threshold=0.
             u = uf
         used.append(u)
     return dict(positions=P, positions_pre=P0, source=src, root_uv=ruv, mask=mask, mask0=mask0, maps=maps, soft=soft,
-                region=region, regions=regions, used=used, stats=_kstats(stats, kz), info=info,
+                region=region, regions=regions, used=used, stats=_kstats(stats, kz, hz), info=info,
                 mix=None if kz is None else kz["weight"], mask_soft=None if kz is None else kz["M"])
 
 
@@ -394,8 +433,22 @@ def _kung(textures, mask, prog, log):
     return r
 
 
-def _kstats(stats, kz):
-    return stats if kz is None else dict(stats, kung=kz["info"])
+def _haircs(Pt, uvt, Pc, uvc, sel, sel_c, prog, log, frac=1.0, full=True):
+    """base(haircs): strokeapp.haircs.run (target, candidate, r_target, r_candidate);
+    frac: the share of its hair that the candidate is (its guides are as fine as the whole hair's)"""
+    from strokeapp import haircs
+    t0 = time.time()
+    if prog is not None:
+        prog.begin("haircs")
+    r = haircs.run(Pt, uvt, Pc, uvc, sel, sel_c, (haircs.N_GUIDE, max(round(haircs.N_GUIDE * frac), 1)), full,
+                   None if prog is None else lambda st, _: prog.begin("haircs_" + st))
+    r["info"]["ms"] = round(1000 * (time.time() - t0))
+    log(f"base(haircs): {r['info']}")
+    return r
+
+
+def _kstats(stats, kz, hz=None):
+    return dict(stats, **({} if kz is None else dict(kung=kz["info"])), **({} if hz is None else dict(haircs=hz["info"])))
 
 
 def _post(P, source, perm, prog, log, sigma, side, root_uv, heads, mask, region):
@@ -566,7 +619,7 @@ ORIENTS = ("keep", "scalp")
 
 
 def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", preset="none", max_strands=None,
-             log=print, prog=None, perm=None, latent=None):
+             log=print, prog=None, perm=None, latent=None, rescue=None, parting=None):
     """A's region dragged by d (texels, (row, col)) and rotated by deg around its centroid, its strands moved with it;
     B keeps its strands rooted outside the placed region. orient: keep = each strand only translated (root to its new
     scalp point; it keeps its direction, e.g. a braid still hangs down; the rotation turns only the root layout),
@@ -574,15 +627,21 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
     preset: none = cut at the placed region as it is; a fusion_refine preset = refine on head 0 = B, head 1 = the moved
     A strands, mask = the placed region (each head subsampled to max_strands first; prog: a Progress)
     perm, latent: as run() (after the cut / refine)
-    -> the same keys as run(): mask0 = the placed region, mask = after refine (+ src, cen)"""
+    rescue: None, or a mode of strokeapp.rescue (MODES): B's removed strands whose rest does not touch A are kept (last, so
+    neither the latent blend nor Perm changes them; not with the baselines, BASES). The result then has
+    rescued (N,) bool and rescued_index (into B's removed strands)
+    parting: None, or a dict of strokeapp.parting's options ({} = its defaults): after the latent blend / Perm, the growth
+    lines of both hairs are joined and B's root directions near the seam made continuous (not with BASES); r["parting"] = its info
+    -> the same keys as run(): mask0 = the placed region, mask = after refine (+ src, cen; origin (N,) = each strand's index
+    in hair_a / hair_b, None for BASES: new strands; moved = (A's strand index, root_uv) of every moved strand)"""
     if preset not in PRESETS:
         raise ValueError(f"preset: one of {PRESETS}")
     if orient not in ORIENTS:
         raise ValueError(f"orient: one of {ORIENTS}")
     t0 = time.time()
-    base = preset == KUNG
+    base = preset if preset in BASES else None
     if base:
-        preset, latent = "none", None
+        preset, latent, rescue, parting = "none", None, None, None
     if hair_b.root_uv is None:
         raise ValueError("hair B has no root_uv: drag fusion needs scalp coordinates")
     res = 256
@@ -616,9 +675,9 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
     Pm, ruv_a, inside = move(sel)
     idx_a = np.flatnonzero(sel)[inside]                             # moved strands -> A's strand index
     reg_b = region_of(hair_b.root_uv)
-    region = reg_b | placed
+    region, moved_a = reg_b | placed, (idx_a, ruv_a)
     tb = np.clip(np.floor(hair_b.root_uv * res).astype(np.int64), 0, res - 1)
-    info, mask = {}, placed
+    info, mask, cut_b, rsc, back = {}, placed, None, None, []
     heads_l = [(Pm, ruv_a), (hair_b.positions, hair_b.root_uv)]         # both hairs before the cut, for the latent blend
     if latent:                          # + A's strands around its region (as far as the blur reaches), moved along
         ring = cv2.dilate(src.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=int(2 * latent) + 2) > 0
@@ -630,7 +689,10 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
         # B: strands rooted outside the placed region; A: every moved strand
         keep_b = ~placed[tb[:, 0], tb[:, 1]]
         Pb, ruv_b, kept_a = hair_b.positions[keep_b], hair_b.root_uv[keep_b], np.ones(len(Pm), bool)
+        idx_b = np.flatnonzero(keep_b)
         used_b = ~keep_b
+        if rescue:
+            cut_b = np.flatnonzero(used_b), hair_b.positions[used_b], hair_b.root_uv[used_b]
     else:
         # fusion_refine on head 0 = B (the base), head 1 = the moved A strands, mask (1 = head 1) = the placed region;
         # each head subsampled to max_strands first (as run())
@@ -652,6 +714,19 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
         info = dict(info, ms_fuse=round(1000 * (time.time() - t1)))
         keep_bs, keep_as = np.asarray(keep[0], bool), np.asarray(keep[1], bool)
         Pb, ruv_b = np.asarray(pos_r[0])[keep_bs], hb.root_uv[keep_bs]
+        idx_b = np.flatnonzero(keep_bs) if hb is hair_b else hb.idx[keep_bs]
+        if rescue:
+            cut_b = (np.flatnonzero(~keep_bs) if hb is hair_b else hb.idx[~keep_bs]), np.asarray(pos_r[0])[~keep_bs], hb.root_uv[~keep_bs]
+        if parting is not None:             # strands the refine cut where it left bare scalp at the seam (see parting.holes)
+            from strokeapp import parting as pt
+            hole = pt.holes(np.concatenate([ruv_a[ha_idx][keep_as], ruv_b]), region, mask)
+            at = lambda uv, m: m[tuple(np.clip(np.floor(uv * res).astype(np.int64), 0, res - 1).T)]  # noqa: E731
+            back = [~keep_as & at(ruv_a[ha_idx], hole & placed), ~keep_bs & at(hb.root_uv, hole & ~placed)]
+            keep_as, keep_bs = keep_as | back[0], keep_bs | back[1]
+            Pb, ruv_b = np.asarray(pos_r[0])[keep_bs], hb.root_uv[keep_bs]
+            idx_b = np.flatnonzero(keep_bs) if hb is hair_b else hb.idx[keep_bs]
+            if rescue:
+                cut_b = (np.flatnonzero(~keep_bs) if hb is hair_b else hb.idx[~keep_bs]), np.asarray(pos_r[0])[~keep_bs], hb.root_uv[~keep_bs]
         Pm, ruv_a = np.asarray(pos_r[1])[keep_as], ruv_a[ha_idx][keep_as]
         kept_a = np.zeros(len(idx_a), bool)
         kept_a[ha_idx[keep_as]] = True
@@ -664,8 +739,15 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
     pos = np.concatenate([np.asarray(Pm, np.float32), np.asarray(Pb, np.float32)])
     source = np.concatenate([np.zeros(len(Pm), np.int8), np.ones(len(Pb), np.int8)])
     ruv = np.concatenate([np.asarray(ruv_a, np.float32), np.asarray(ruv_b, np.float32)])
-    kz = None
-    if base:                            # the whole hair A moved along = its donor texture (not moved: A's own texture)
+    origin = None if base else np.concatenate([idx_a[kept_a], idx_b])
+    kz = hz = None
+    if base in HAIRCSS:                 # r_target = the placed region, r_candidate = A's region, already moved there
+        preset = base
+        hz = _haircs(hair_b.positions, hair_b.root_uv, Pm, ruv_a, placed, np.ones((res, res), bool), prog, log,
+                     len(Pm) / max(len(hair_a.positions), 1), base != HAIRCS_CUT)
+        pos, ruv, source = hz["positions"], hz["root_uv"], (~hz["side"]).astype(np.int8)
+        kept_a, used_b = hz["keep_c"], ~hz["keep_t"]
+    elif base:                          # the whole hair A moved along = its donor texture (not moved: A's own texture)
         def moved(before):
             if not np.any(d) and not deg:
                 return _ktexture(hair_a)
@@ -680,6 +762,26 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
     if latent:                                                            # the region's own strands last: they win a texel
         heads_l[0] = tuple(np.concatenate([r, x]).astype(np.float32) for r, x in zip((Pr, ruv_r), heads_l[0]))
     pos, pos0, perm_info, latent_info = _post(pos, source, perm, prog, log, latent, source == 0, ruv, heads_l[::-1], mask, region)
+    pinfo = None
+    if parting is not None:
+        from strokeapp import parting as pt
+        if prog is not None:
+            prog.begin("parting")
+        lines = pt.move(pt.find(hair_a.positions, hair_a.root_uv), cen, d, deg)
+        pos0 = pos if pos0 is None else pos0
+        refilled = [int(x.sum()) for x in back]
+        pos, pinfo = pt.repair(pos, source, ruv, (hair_b.positions, hair_b.root_uv), lines, mask, region, log=log, **parting)
+    if cut_b is not None:
+        from strokeapp import rescue as rq
+        rsc = rq.rescue(cut_b[1], cut_b[2], pos[source == 0], pos[source == 1], ruv[source == 1], mask, rescue, log=log)
+        n_r = len(rsc["index"])
+        pos = np.concatenate([pos, rsc["positions"]])
+        pos0 = None if pos0 is None else np.concatenate([pos0, rsc["positions"]])      # "before" shows them too
+        ruv = np.concatenate([ruv, rsc["root_uv"]])
+        source = np.concatenate([source, np.ones(n_r, np.int8)])
+        origin = np.concatenate([origin, cut_b[0][rsc["index"]]])
+        used_b = used_b.copy()
+        used_b[cut_b[0][rsc["index"]]] = False
     if prog is not None:
         prog.begin("render")
     used_a = np.zeros(len(hair_a.positions), bool)
@@ -693,12 +795,17 @@ def drag_run(hair_a, prob_a, hair_b, d=(0.0, 0.0), deg=0.0, orient="keep", prese
         stats["perm"] = perm_info
     if latent_info is not None:
         stats["latent"] = latent_info
+    if pinfo is not None:
+        stats["parting"] = dict({k: pinfo[k] for k in ("flipped", "bent", "adopted", "joins", "ms")}, refilled=refilled)
+    if rsc is not None:
+        stats["rescue"] = rsc["info"]
     lam = info.get("fm", {}).get("lam") if isinstance(info.get("fm"), dict) else None
     if lam is not None:
         stats["lam"] = float(lam)
     log(f"drag fusion {preset}: A {stats['kept_a']} moved (+{stats['moved_out']} off the scalp) + B {stats['kept_b']} "
         f"({stats['ms']} ms)")
-    return dict(positions=pos, positions_pre=pos0, source=source, root_uv=ruv, mask=mask, mask0=placed, maps=None, soft=None,
+    extra = {} if rsc is None else dict(rescued=np.arange(len(pos)) >= len(pos) - n_r, rescued_index=rsc["index"])
+    return dict(**extra, positions=pos, positions_pre=pos0, source=source, root_uv=ruv, mask=mask, mask0=placed, maps=None, soft=None,
                 region=region, regions=[region_of(hair_a.root_uv) | placed, reg_b],
-                used=[used_a, used_b], stats=_kstats(stats, kz), info=info, src=src, cen=cen,
+                used=[used_a, used_b], stats=_kstats(stats, kz, hz), info=info, src=src, cen=cen, origin=origin, moved=moved_a, parting=pinfo,
                 mix=None if kz is None else 1 - kz["weight"], mask_soft=None if kz is None else kz["M"])

@@ -104,6 +104,23 @@ A 的髮型，把圈選區域換成 B 的頭髮。
   - 每根髮絲都是混合的結果，A / B 來源（根數、特寫、向量場的交界）只依髮根在不在 mask 內；「各自照片的髮色」= 兩色以同一張模糊 mask 混合（同她的 color map）。
   - 拖曳頁是延伸（原方法沒有拖曳）：提供的貼圖 = 整頂 A 一起移動後重新編碼（沒移動時 = A 的原貼圖），移動後 A 的密度只留在 B 的頭髮區與放置區內，否則髮線對齊會讓臉上長頭髮。
   - 儲存另有 `mask_kung_blurred.png`（模糊後的 mask）。
+- **base(haircs)**（「精修」選單；`haircs.py`）：第二個對照組，HairCS 論文（`../HairCS.pdf`）6.1 節的 hairstyle blending，依論文自行實作（沒有公開程式可呼叫）。約 25–55 s，按「融合」才跑；
+  「髮絲上限」與「Gaussian mask」不適用（停用）。步驟（A = 論文的 target、B = candidate）：
+  1. 頭皮分 8 個語意區（前額、左右前額、頭頂、頂後、左右顳、枕部）：左右對稱並平滑後的頭皮法向做 K-means（6 群），不在中線上的群用面的連通元件拆成左右；
+  2. 兩個髮型各取 500 條導線，導線屬於它髮根所在的區；3. 選到的區：移除 A 的導線、換成 B 的導線；
+  4. 方向過濾：匯入的導線，髮根切線與最近 8 條 A 側導線（平均切線）的 cos < 0.7 就刪掉（k、門檻同論文）；5. 由留下的導線得到整頭髮絲。
+  - **區域和 mask 不同**：論文由使用者指定語意區，這裡由融合 mask 推得：被蓋到 ≥ 50 % 的區**整區**替換，沒有任何一區過半就取蓋到最多的那一區。
+    小範圍圈選會被放大成一整區（統計列列出換了哪些區；「最終 mask」= 這些區、「第 1 階段」= 原 mask），和 base(kung)、本方法比較時要注意。
+  - **由導線得到整頭髮絲（論文 4.4–4.5 節、附錄 A、B；`haircs_synth.py`）**：每條導線一個 wrapper（頭皮 Voronoi 區沿導線掃出的管），從 10 % 粗細膨脹 30 次，每次用連續碰撞偵測（ACCD）
+    避開其他 wrapper、頭髮體積邊界與身體，被擋住的量推動導線（XPBD 彈性桿）；再依每個髮根在 wrapper 內的角度與相對半徑長出髮絲，最後全部髮絲以 Adam 做形狀 + 密度 + 邊界的 relaxation，到 loss 剩 10 % 為止。
+    參數 = 論文 Table 3（1 head unit 當作 1 m：HairCS 頭皮 0.077、本專案 0.081 m²）。**整頭髮絲都是重新生成的，沒被替換的區域也會失去原本的細節**（同原方法）。整個融合約 25–55 s（CPU 碰撞佔大半）。
+  - **base(haircs-mask)**（只在融合頁）= 同 base(haircs)，但替換區就是融合 mask，不放大成語意區；替換範圍和 base(kung)、本方法一致，量化比較用這個。不是 6.1 節原本的用法。
+    mask 很小時（小於一撮，約 1 cm）可能沒有任何導線的髮根落在裡面，就不會換到 B（統計列「匯入 0」）。
+  - **base(haircs-cut)** = 只做到步驟 4 的簡化版（約 1–2 s）：留下的導線直接用它原本的髮絲；因導線被刪而空出的頭皮，由最近的留下導線的撮取樣髮絲、平行傳輸到該髮根補上。
+  - **與論文不同**：輸入是髮絲不是髮片，導線 = wisp 分群（`wisps.py`）中最接近平均的那根（500 是自訂值），頭髮體積由留下的導線的髮絲體素化；髮根沿用輸入髮型的髮根（論文是均勻撒點）；
+    每根 64 點（論文直髮 32、捲髮 64）；方向一致的公式與密度的單位論文沒寫（前者用 8 個鄰居的平均切線，後者令起始的均方根誤差 = 1）；分線不擬合曲線，改為髮根不歸給走向相反的導線；
+    導線移動後太靠近的 wrapper 改用縮小半徑處理。其餘見檔頭。不修穿過頭的髮絲（只列根數）。B 在該區沒有頭髮的地方維持沒有。
+  - 拖曳頁：替換區 = 放置區域（不用語意區，因為搬移後的區域不對應語意區），匯入的導線 = 移過來的 A。A 的走向和 B 差很多時（例：辮子），大部分導線會被方向過濾刪掉，這是原方法的性質。
 - **Gaussian mask**（「Gaussian mask」選單，預設不套用；`latent.py`）：後處理，在精修之後、Perm 之前，做法同
   `../NCKU_3D_hair_reconstruction/inference/img2hair_kung_mul2.py` 的 `scalp_texture_blending`：A、B 兩個髮型用 DiffLocks 髮絲 VAE 的 encoder
   投影成 64 通道的 latent 頭皮貼圖，以高斯模糊的融合 mask 混合 `(1 − M)·T_A + M·T_B`，再用 decoder 解回 3D。σ = 模糊程度（貼圖格數），原程式是 9；
@@ -162,19 +179,24 @@ A 的髮型，把圈選區域換成 B 的頭髮。
 - **Perm 頭型**：用了 Perm 投影的結果會多一個「融合結果（Perm 頭型）」面板，把同一頭髮絲畫在 Perm 自己的頭（`../perm/data/head.obj`，
   用投影時的座標對齊放回）上；角度、縮放、顏色、分頁與融合結果同步，在任一張上拖曳 / 滾輪都可以。沒用 Perm 的結果不顯示。
   儲存時另存 `preview_perm_head_yaw*.png`。
-- **頭皮向量場與 |div|**：融合後自動計算（10 萬根單獨算約 0.5 s，頁面上與背景預覽同時跑約 1–3 s，不擋融合結果）。頭皮 32 × 32 格，每格取其法向柱體內髮絲的加權平均切線（箭頭），
-  以及穿過柱體各面的淨通量的絕對值（|div|，越大 = 流向越不連續：分線、髮旋、接不順的地方）；標出 A / B 交界，並比較交界格與其他格的平均。
+- **頭皮向量場 / 密度**：融合後自動計算（10 萬根單獨算約 0.5 s，頁面上與背景預覽同時跑約 1–3 s，不擋融合結果）。頭皮 32 × 32 格，每格取其法向柱體內髮絲的加權平均切線（箭頭），
+  右圖用分頁切換 `|div|`、`髮根密度`、`上方頭髮密度`。`|div|` = 穿過柱體各面的淨通量的絕對值（|div|，越大 = 流向越不連續：分線、髮旋、接不順的地方）；標出 A / B 交界，並比較交界格與其他格的平均。
   定義與 `../hair_algorithms/flow_field`（`compute_grid_vector_field` / `cal_grid_flux_3d`）相同，`flow.py` 用 numba 一次算完（原版兩個 Python 迴圈約 11 s，
-  結果差 < 1e-6）。面板上的分頁可切到載入時的 A、B 各自的向量場與 |div|（載入後就能看，不必先融合），用來對照。儲存時另存 `flow.png`、`div.png`、`flow.npz`。
+  結果差 < 1e-6）。面板上的分頁可切到載入時的 A、B 各自的向量場與 |div|（載入後就能看，不必先融合），用來對照。儲存時另存 `flow.png`、`div.png`、`density_roots.png`、`density_above.png`、`flow.npz`。
+  - **髮根密度** = 格內髮根數 ÷ 格內頭皮面積；**上方頭髮密度** = 經過該格上方柱體（沿法向 40 cm 內）的髮絲數 ÷ 柱體截面積，不論髮根在哪裡。單位都是根/cm²；
+    色階上限依髮型取整數，寫在圖下方，**比較兩張圖時先看上限是否相同**。
 
 ## 拖曳融合（http://127.0.0.1:7860/drag）
 
-把 A 圈選的一塊頭髮（例如辮子）搬到 B 頭上的任意位置。
+把 A 圈選的一塊頭髮（例如辮子）搬到 B 頭上的任意位置；同一個 B 可以放上多個提供區域（A1、A2…，最多 6 個），依序融合。
 
-1. 左邊載入 **A**（提供區域；預設是 HairCS 特殊髮型，辮子優先），像融合頁一樣圈選（圈選筆刷 / 套索 / 筆刷，可換視角）。
+1. 左邊載入 **A1**（提供區域；預設是 HairCS 特殊髮型，辮子優先），像融合頁一樣圈選（圈選筆刷 / 套索 / 筆刷，可換視角）。
    A 的區域 = 頭皮貼圖上被選到的髮根格子（與融合頁「A 的區域」同樣的 mask：每格平均機率 ≥ 0.5，再平滑）。
+   **多個區域**（左上「提供區域」清單）：「＋ 新增區域」加一個（先載入與目前區域相同的髮型，可直接圈另一塊，或換別的髮型），點一列切換要編輯的區域；
+   每個區域各有自己的髮型、筆畫、位置、旋轉、髮絲方向與顏色。**由上往下依序融合**：第 1 個放到 B 上，下一個放到前一步的結果上，重疊處後面的蓋過前面的；
+   拖曳 ⠿ 或按 ▲▼ 調整順序，取消勾選 = 暫時不融合。順序、勾選與位置跟著結果分頁，可開新分頁比較不同順序。
 2. 載入 **B**（底，不用圈選）。
-3. 「頭皮」面板：A 的區域（A 色）畫在 B 的頭皮上（B 的髮根區 = B 色），**拖曳它換位置**，滾輪 / 滑桿旋轉，「歸位」放回原處。
+3. 「頭皮」面板：各區域以自己的顏色畫在 B 的頭皮上（B 的髮根區 = B 色；重疊處顯示最後融合的，白邊 = 目前編輯的），**拖曳它換位置**（按到哪個區域就選哪個），滾輪 / 滑桿旋轉，「歸位」放回原處。
    可切「3D 頭」（yaw / pitch，拖曳頭皮以外的地方轉頭）或「頭皮貼圖」（256 × 256 UV，最精確；淡藍 = A 原本的位置）。
    拖曳是在頭皮貼圖座標上平移 / 旋轉（`u' = 中心 + R(角度)(u − 中心) + 位移`），網頁端即時畫，放開後才融合（~0.5 s + 預覽）。
 4. 融合（`fusion.drag_run`）：A 區域內的髮絲移到新位置，髮根落在 DiffLocks 頭皮網格的新位置上；
@@ -186,9 +208,15 @@ A 的髮型，把圈選區域換成 B 的頭髮。
    約 15–20 s；結果的髮絲也只剩這些）。進度條與剩餘時間同融合頁（共用 `/api/fusion_progress` 與 `fusion_timing.json`，
    兩頁同時只能跑一個融合）。結果的「頭皮 mask」可切「最終 mask（精修後）」/「放置區域（精修前）」。
    **Gaussian mask** 與 **Perm 投影**同融合頁（精修之後；「後處理前」分頁、另存 `fused_strands_pre_perm.npz`，有 Gaussian mask 時名為 `..._pre_post.npz`）。
-- 兩邊都要有 `root_uv`。A、B 用 session 的 `da` / `db` 槽，跟融合頁（`a` / `b`）互不影響。
-- **儲存**：`data/app/drag/<時間>__<A>__<B>/`（`fused_strands.npz`（positions、root_uv、source：0 = A / 1 = B）、
-  `mask_a_source.png` / `mask_a_placed.png` / `mask_final.png`（精修後）/ `mask_b.png`、A 的筆畫與機率、4 個角度預覽與頭皮、meta.json（位移、旋轉、方向））。
+- **保留 B 被切髮絲**（上方選單，預設不保留；`rescue.py`）：髮根在放置區內、但離開 A 之後還有夠長一段的 B 髮絲不刪，髮根留在原處，和 A 重疊的一段壓低、貼著頭皮從 A 底下穿出。
+  `沒碰到 A 的部分全保留`（B 可能從 A 上方垂過）/ `保留，A 一律在最上面`。融合約多 3 s；對照組不適用。方法、survey、比較見 `LOG.md`、`checkpoints.md`。
+- **生長線接續**（上方選單，預設不處理；`parting.py`）：把 A、B 被切斷的生長線（分線）用平滑曲線接起來，新舊分線之間的 B 髮絲換邊，再讓接縫 3 cm 內 B 的髮根走向漸變成 A 的（不跨過分線）。方法說明見 `docs/parting.md`。
+  A 完全不動。約多 3 s；在 Gaussian mask / Perm 之後、保留 B 被切髮絲之前做（多區域時 Perm 仍在最後）。辮子、包頭不建議用。「後處理前」分頁可對照。方法與比較見 `LOG.md`、`checkpoints.md`。
+- **多個區域時的設定**（`chain.py`）：精修、Gaussian mask、生長線接續、保留 B 被切髮絲、對照組在每一步各做一次（底 = 前一步的結果）；Perm 只在最後對整頭做一次（接縫 = 所有來源的交界）。
+  精修 / Gaussian mask 的時間因此約乘以區域數；`none` 每多一個區域約多 0.2 s。對照組會重新產生整頭髮絲，前面區域的來源標示改由最近的髮根決定。只有一個區域時與單次 `drag_run` 完全相同。
+- 兩邊都要有 `root_uv`。A1、A2…、B 用 session 的 `da`、`da2`… / `db` 槽，跟融合頁（`a` / `b`）互不影響。
+- **儲存**：`data/app/drag/<時間>__<A>__<B>/`（`fused_strands.npz`（positions、root_uv、source：0 … n−1 = 依融合順序的第幾個區域、n = B；一個區域時即 0 = A / 1 = B）、
+  `mask_a_source.png` / `mask_a_placed.png` / `mask_final.png`（精修後）/ `mask_b.png`、A 的筆畫與機率、4 個角度預覽與頭皮、meta.json（`regions`：依融合順序的髮型、位移、旋轉、方向）；第 2 個以後的區域，檔名的 `a` 改為 `a2`、`a3`…）。
 
 ## 程式結構（`strokeapp/`）
 
@@ -199,17 +227,21 @@ A 的髮型，把圈選區域換成 B 的頭髮。
 | `live.py` | 互動推論 session：每個髮型只算一次與筆畫無關的部分（髮絲取樣 / 投影 / 可見性、傳播權重、各視角髮絲 id 圖），每筆只跑網路；繪製視角（`draw_view`）與多角度筆畫（`predict_multi`） |
 | `raster.py` | 快速髮絲預覽（id 圖 + 著色，任意 yaw / pitch）；放大視窗（`view(win=)` / `zoom_view`）；接合部位置與視角（`seam_views`）；Perm 頭型（`view(head="perm")`）；無頭髮人頭 + 頭皮貼圖（`head_view` / `shade_head`） |
 | `fusion.py` | 兩個髮型融合：逐髮絲機率 → 頭皮貼圖 mask → scribble_fusion / fusion_refine（→ Perm 投影）；拖曳融合（`scalp_maps` 每格頭皮位置與座標系、`drag_run`） |
+| `chain.py` | 拖曳融合多個區域：依序呼叫 `fusion.drag_run`，追蹤每根髮絲來自哪個區域，最後才做 Perm |
 | `perm.py` / `perm_worker.py` | Perm 投影：座標對齊（ICP）、髮絲重採樣、常駐 worker 管理 / worker 本身（貼圖擬合 → θ → θ、β 投影 → 解碼） |
 | `latent.py` | Gaussian mask：髮絲 VAE 編碼成 latent 貼圖、以模糊 mask 混合、解碼回 3D |
 | `headfix.py` | Gaussian mask / Perm 投影後的穿頭修正：頭的有號距離場、換掉深穿的髮絲、推出淺穿的點 |
+| `parting.py` / `parting_eval.py` | 生長線接續：找分線、接線、換邊、以分線為屏障平滑髮根走向 / 接縫處理方法的比較 |
 | `kung.py` | 對照組 base(kung)：以本專案的 mask 呼叫 `img2hair_kung_mul2.py` |
+| `haircs.py` / `haircs_synth.py` | 對照組 base(haircs)：HairCS 6.1 節（頭皮語意區、導線替換、方向過濾）/ 4.4–4.5 節（wrapper relaxation、髮絲合成） |
+| `rescue.py` / `rescue_eval.py` | 拖曳融合：保留 B 髮根被切、其餘沒和 A 重疊的髮絲 / 各種做法的指標與渲染比較 |
 | `wisps.py` | 把髮絲分成 wisp（髮根 + PCA、k-means）與以 wisp 為單位的投票 |
 | `slot.js` | 融合頁與拖曳頁共用的髮型面板（載入、圈選、多視角筆畫） |
-| `flow.py` | 頭皮向量場與 \|div\|（`compute`）、每格來源與交界統計、兩張圖 |
+| `flow.py` | 頭皮向量場、\|div\|、髮根密度與上方頭髮密度（`compute`）、每格來源與交界統計、各張圖 |
 | `preview.js` | 三個頁面共用：預覽的滾輪放大 / 平移（`PrevZoom`）；融合頁與拖曳頁的接合部特寫面板（`SeamPanel`）、結果分頁（`ResultTabs`）、Perm 頭型面板（`PermHeadPanel`）與向量場面板（`FlowPanel`） |
 | `picker.js` | 挑檔小視窗（兩個頁面共用；`/api/browse` 只列 `hairsrc.ROOTS`、`/api/recent`；4 視角預覽 `/api/thumb?spec=`） |
 | `thumbs.py` | 挑檔預覽：髮型檔 → 4 視角圖（`raster`），快取於 `data/app/thumbs/`，啟動時背景預先畫 |
-| `app.py` / `app.html` / `fusion.html` | HTTP API（`/api/{list,load,model,predict,view,draw_view,sim_stroke,save,browse,recent,thumb,log}`、`/api/fusion_{list,load,predict,draw_view,run,progress,view,seam,flow,save}`、`/api/drag_{source,head,run,view,seam,flow,save}`、`/api/result_close`）與網頁（`/`、`/fusion`、`/drag`） |
+| `app.py` / `app.html` / `fusion.html` | HTTP API（`/api/{list,load,model,predict,view,draw_view,sim_stroke,save,browse,recent,thumb,log}`、`/api/fusion_{list,load,predict,draw_view,run,progress,view,seam,flow,save}`、`/api/drag_{source,head,run,view,seam,flow,save,drop}`、`/api/result_close`）與網頁（`/`、`/fusion`、`/drag`） |
 
 ## 開發守則
 

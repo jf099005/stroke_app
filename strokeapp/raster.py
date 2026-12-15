@@ -212,21 +212,22 @@ PITCHES = (-30, 75)        # the pages' pitch range (multiples of 15)
 
 
 def seam_views(positions, source, n=4, near=0.006, apart=0.03):
-    """where the two sources' hair meets: up to n places along the junction of their roots (strands rooted within `near`
-    m of a root of the other source), at least `apart` m from each other, the longest stretch first, each with the
+    """where the hair of different sources (labels 0, 1, ...) meets: up to n places along the junction of their roots (strands rooted within `near`
+    m of a root of another source), at least `apart` m from each other, the longest stretch first, each with the
     view that looks at the scalp there head-on -> ([dict(yaw, pitch, x, y)], number of strands at the junction);
     x, y: the place in that view (center = head_center()), as fractions of the full image"""
     from scipy.cluster.vq import kmeans2
     from scipy.spatial import cKDTree
     from highlighting.generate_from_3D_models.initial_masks_generation import money_piece_filter as mpf
     r = np.asarray(positions[:, 0], np.float64)
-    a, b = np.flatnonzero(source == 0), np.flatnonzero(source != 0)
-    if not len(a) or not len(b):
+    labels = np.unique(source)
+    if len(labels) < 2:
         return [], 0
-    da, db = cKDTree(r[b]).query(r[a])[0], cKDTree(r[a]).query(r[b])[0]
-    s = np.concatenate([r[a[da < near]], r[b[db < near]]])
+    parts = [(r[source == c], r[source != c]) for c in labels]
+    ds = [cKDTree(o).query(a)[0] for a, o in parts]
+    s = np.concatenate([a[d < near] for (a, _), d in zip(parts, ds)])
     if not len(s):                       # the regions do not touch: the closest pair of roots
-        s = r[a[[int(da.argmin())]]]
+        s = parts[0][0][[int(ds[0].argmin())]]
     k = min(n, len(s))
     cen, lab = kmeans2(s, k, minit="++", seed=0) if k > 1 else (s, np.zeros(1, int))
     places = []

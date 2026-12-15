@@ -58,7 +58,7 @@
     <option value="mean">A、B 合併（平均）</option>
     <option value="strands">直接：A 未選髮絲 + B 已選髮絲</option>
   </select>
-  <label title="fusion_refine preset；none 以外要按「融合」才跑（2 × 10 萬髮絲約 4 分鐘）；base(kung) = 對照組：學姐論文的方法（img2hair_kung_mul2.py），用同一張 mask 在潛在貼圖上高斯混合後重新取樣、解碼全部髮絲">精修</label><select id="preset"></select>
+  <label title="fusion_refine preset；none 以外要按「融合」才跑（2 × 10 萬髮絲約 4 分鐘）；base(kung) = 對照組：學姐論文的方法（img2hair_kung_mul2.py），用同一張 mask 在潛在貼圖上高斯混合後重新取樣、解碼全部髮絲；base(haircs) = 對照組：HairCS 論文 6.1 節，把 mask 蓋到過半的頭皮語意區（共 8 區）整區換成 B 的導線與髮絲，刪掉與鄰居方向不合的導線，再由導線重新合成全部髮絲（4.4–4.5 節，約 40 s）；base(haircs-mask) = 同 base(haircs)，但直接替換圈選的 mask，不放大成語意區（和 base(kung) 比較用）；base(haircs-cut) = 不重新合成、沿用原髮絲（約 2 s）">精修</label><select id="preset"></select>
   <label>精修髮絲上限</label><select id="maxs"><option value="20000">每頭 2 萬</option><option value="40000">每頭 4 萬</option><option value="0">全部（慢）</option></select>
   <label title="後處理：用髮絲 VAE 的 encoder 把 A、B 投影到 latent 頭皮貼圖，以高斯模糊的融合 mask 混合 (1−M)·A + M·B，再用 decoder 解回 3D（同 NCKU_3D_hair_reconstruction/inference/img2hair_kung_mul2.py）。只改接縫兩側 2σ 內的髮絲，髮根不變；在精修之後、Perm 之前">Gaussian mask</label><select id="latent" title="σ = mask 模糊的程度（256 頭皮貼圖的格數）；越大過渡帶越寬">
     <option value="">不套用</option><option value="3">σ 3</option><option value="6">σ 6</option><option value="9">σ 9（原程式）</option><option value="15">σ 15</option></select>
@@ -152,7 +152,7 @@ let viewRuns = [];
 function fparams() {
   const preset = $("preset").value;
   return {combine: $("combine").value, preset, threshold: +$("thr").value,
-          tab: rt.cur.id, max_strands: preset === "none" ? 0 : +$("maxs").value, latent: isKung() ? "" : $("latent").value, perm: $("perm").value, perm_band: $("pband").value,
+          tab: rt.cur.id, max_strands: preset === "none" ? 0 : +$("maxs").value, latent: isBase() ? "" : $("latent").value, perm: $("perm").value, perm_band: $("pband").value,
           yaw: +$("yaw").value, pitch: +$("pitch").value, colors: $("colors").value,
           col_a: $("col_a").value, col_b: $("col_b").value, show: showMode, scalp: $("scalp").value, uni: $("uni").value, ...pz.params()};
 }
@@ -172,9 +172,9 @@ const fmtDur = s => s < 1 ? Math.round(1000 * s) + " ms" : s < 60 ? s.toFixed(1)
 const optText = id => $(id).selectedOptions[0] ? $(id).selectedOptions[0].textContent : $(id).value;
 function fsettings() {
   const preset = $("preset").value, combine = $("combine").value;
-  return {preset, combine, combineText: optText("combine"), maxs: preset === "none" || preset === KUNG || combine === "strands" ? null : +$("maxs").value,
+  return {preset, combine, combineText: optText("combine"), maxs: preset === "none" || BASES.includes(preset) || combine === "strands" ? null : +$("maxs").value,
           maxsText: optText("maxs"), thr: +$("thr").value, run: $("run").value, strokeGen, wisps: +$("wisps").value,
-          latent: isKung() ? "" : $("latent").value, perm: $("perm").value && $("perm").value + "（" + optText("pband") + "）", permText: $("perm").value ? optText("perm") + "，" + optText("pband") : "不投影"};
+          latent: isBase() ? "" : $("latent").value, perm: $("perm").value && $("perm").value + "（" + optText("pband") + "）", permText: $("perm").value ? optText("perm") + "，" + optText("pband") : "不投影"};
 }
 function cfgText(c) {
   return `精修 <b>${c.preset}</b> · ${c.combineText}` + (c.maxs != null ? ` · ${c.maxsText}` : "") +
@@ -244,9 +244,9 @@ async function fuse(manual) {
     t.used = A.loaded === loads[0] && B.loaded === loads[1] ? {a: {[yaws.a]: r.used_a}, b: {[yaws.b]: r.used_b}} : {};
     t.stats = `A ${s.kept_a} + B ${s.kept_b} = ${s.n} strands` +
       (s.mask0_frac != null ? ` · mask 佔頭髮區 ${(100 * s.mask0_frac).toFixed(1)} %` +
-        (s.preset !== "none" && !s.kung ? ` → 精修後 ${(100 * s.mask_frac).toFixed(1)} %` : "") : "") +
+        (s.preset !== "none" && !s.kung && !(s.haircs && !s.haircs.regions) ? ` → ${s.haircs ? "語意區" : "精修後"} ${(100 * s.mask_frac).toFixed(1)} %` : "") : "") +
       (s.lam != null ? ` · λ ${s.lam.toFixed(1)}` : "") +
-      kungText(s.kung) +
+      kungText(s.kung) + haircsText(s.haircs, s.preset) +
       (s.latent ? !s.latent.n_changed ? "\nGaussian mask：沒有接縫，未改動" : `\nGaussian mask σ ${s.latent.sigma}：改動 ${s.latent.n_changed} / ${s.latent.n} 根 · 穿過頭的髮絲 ${s.latent.through_head.join(" → ")} 根 · ${(s.latent.ms / 1000).toFixed(1)} s` : "") +
       (s.perm ? !s.perm.n_changed ? "\nPerm：沒有接縫（只有一個來源），未改動" : `\nPerm：貼圖擬合誤差 ${s.perm.fit_pos_err_cm.toFixed(2)} cm · 投影後對輸入 ${s.perm.proj_pos_err_cm.toFixed(2)} cm · ${s.perm.cached ? "沿用上一次投影" : (s.perm.ms / 1000).toFixed(1) + " s"}` +
         `\nPerm 改動 ${s.perm.n_changed} / ${s.perm.n} 根` + (s.perm.through_head ? ` · 穿過頭的髮絲 ${s.perm.through_head.join(" → ")} 根` : "") + (s.perm.seam_diff_cm ? ` · 接縫兩側髮絲差異 ${s.perm.seam_diff_cm.map(x => x.toFixed(2)).join(" → ")} cm` : "") : "") +

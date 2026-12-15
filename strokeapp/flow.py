@@ -1,14 +1,17 @@
-"""Scalp flow field of a (fused) hair and its |div|, fast enough to show after every fusion.
+"""Scalp flow field of a (fused) hair, its |div| and the hair's density, fast enough to show after every fusion.
 
 Same quantities as the research code, on the same scalp grid (n x n cells, each with a column along its normal):
     vec   per-cell weighted mean of the strands' unit tangents (hair_algorithms.flow_field.compute_grid_vector_field)
     flux  net outward flux of those tangents through the column's faces (cal_grid_flux_3d); |flux| = "|div|", large
           where the flow is discontinuous: partings, whorls, a junction that does not match
-There they are two Python loops over the cells (~11 s for 100 k strands at n = 32); here one numba pass over the samples.
+    roots  strand roots in the cell per cm2 of scalp
+    above  strands passing through the column above the cell (rooted there or not) per cm2 of its cross-section
+There vec and flux are two Python loops over the cells (~11 s for 100 k strands at n = 32); here one numba pass over the samples.
 
     r = compute(positions, n=32)     # dict(vec (n, n, 3) in the cell frame (t1, t2, normal), flux, ok, valid), (row, col)
     s = cell_sources(positions, source, r)                # which hair each cell's roots come from
-    flow_rgb, div_rgb = images(r, s, color_a, color_b)    # row 0 = forehead, as the app's scalp texture
+    flow_rgb, div_rgb = images(r, s, [color_a, color_b])  # row 0 = forehead, as the app's scalp texture
+    d = densities(r, s)                                   # dict(roots=, above=) of dict(img, max = the color scale's end)
 
 n = 32 is the research default. At 64 (1.7 s) neighboring cells of hair_algorithms' ScalpGrid are partly out of order, so
 the arrows would not be readable; the pages use 32.
@@ -25,7 +28,8 @@ import numpy as np
 BAND, MIN_PTS, SEG = 0.3, 3, 16          # edge_detect_flux_3d's band / min_pts; points per culling sphere
 EDGE = 0.3                               # |div| above this = a discontinuity (the research's 2_stage / mask threshold)
 _NB = None
-_GRIDS = {}
+_GRIDS, _AREAS = {}, {}
+MIN_AREA = 0.2                           # cells with less scalp under them than this share of their cross-section have no root density
 _LOCK = threading.Lock()
 
 
@@ -52,7 +56,7 @@ def _numba():
                 rad[s, k] = np.sqrt(r) * (1 + 1e-5) + 1e-7
 
     @numba.njit(cache=True, nogil=True)
-    def cells(pos, cen, rad, o, B, hs, hmin, hmax, c0, step, vec, flux, ok):
+    def cells(pos, cen, rad, o, B, hs, hmin, hmax, c0, step, vec, flux, ok, above):
         """cells c0, c0 + step, ...: B (C, 3, 3) rows = t1, t2, normal"""
         S, P = pos.shape[0], pos.shape[1]
         ext = np.array([hs, hs, 0.5 * (hmax - hmin)])
@@ -65,6 +69,7 @@ def _numba():
             n, w_, v_ = np.zeros((3, 2), np.int64), np.zeros((3, 2)), np.zeros((3, 2))      # per axis: - / + band
             M = 0
             for s in range(S):
+                M0 = M
                 for k in range(cen.shape[1]):
                     r = rad[s, k]
                     d0, d1, d2 = cen[s, k, 0] - q[0], cen[s, k, 1] - q[1], cen[s, k, 2] - q[2]
@@ -96,6 +101,7 @@ def _numba():
                                 n[a, e] += 1
                                 w_[a, e] += w
                                 v_[a, e] += w * t[a]
+                above[c] += M > M0
             if W > 0:
                 for a in range(3):
                     vec[c, a] = V[a] / W
@@ -118,6 +124,38 @@ def grid(n):
         return _GRIDS[n]
 
 
+def _in_cells(g, points):
+    """(cells,) number of points on the scalp (strand roots, samples of the mesh) within each valid cell's cross-section"""
+    from scipy.spatial import cKDTree
+    from hair_algorithms.update_contour.grid import uv_to_rc
+    v, hs = uv_to_rc(g.grid_valid), g.half_size
+    o, t1, t2, nm = (np.asarray(uv_to_rc(a)[v], np.float64) for a in (g.grid_pos, g.grid_t1, g.grid_t2, g.grid_normal))
+    out = np.zeros(len(o))
+    if len(points):
+        for c, i in enumerate(cKDTree(points).query_ball_point(o, 2 * hs)):
+            d = points[i] - o[c]
+            out[c] = ((np.abs(d @ t1[c]) <= hs) & (np.abs(d @ t2[c]) <= hs) & (np.abs(d @ nm[c]) <= hs)).sum()
+    return out
+
+
+def _areas(n, samples=400000):
+    """(cells,) m2 of scalp within each valid cell's cross-section (less than the whole at the scalp's edge; cached)"""
+    g = grid(n)
+    with _LOCK:
+        if n not in _AREAS:
+            from hair_algorithms.scalp.scalp_grid import load_scalp_mesh
+            from hair_algorithms.update_contour.grid import default_dataset_path
+            V, _, _, F = load_scalp_mesh(os.path.join(default_dataset_path(), "body_data", "scalp.ply"))
+            T = np.asarray(V, np.float64)[np.asarray(F)]
+            a = np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1) / 2
+            rng = np.random.default_rng(0)
+            f, u = rng.choice(len(a), samples, p=a / a.sum()), rng.random((samples, 2))
+            u = np.where(u.sum(1, keepdims=True) > 1, 1 - u, u)
+            P = T[f, 0] + u[:, :1] * (T[f, 1] - T[f, 0]) + u[:, 1:] * (T[f, 2] - T[f, 0])
+            _AREAS[n] = _in_cells(g, P) * a.sum() / samples
+        return _AREAS[n]
+
+
 def compute(positions, n=32):
     global _NB
     from hair_algorithms.update_contour.grid import H_MAX, H_MIN, uv_to_rc
@@ -134,33 +172,38 @@ def compute(positions, n=32):
     ns = (pos.shape[1] + SEG - 1) // SEG
     cen, rad = np.empty((S, ns, 3), np.float32), np.empty((S, ns), np.float32)
     v, f, ok = np.zeros((len(o), 3)), np.zeros(len(o)), np.zeros(len(o), bool)
+    above = np.zeros(len(o), np.int64)
     T = max(1, (os.cpu_count() or 4) - 2)                 # threads, not numba's parallel: other requests run numba too
     with ThreadPoolExecutor(T) as ex:
         cut = np.linspace(0, S, T + 1).astype(int)
         list(ex.map(lambda i: spheres(pos, cut[i], cut[i + 1], cen, rad), range(T)))
         K = 4 * T
-        list(ex.map(lambda i: cells(pos, cen, rad, o, B, float(g.half_size), float(H_MIN), float(H_MAX), i, K, v, f, ok),
+        list(ex.map(lambda i: cells(pos, cen, rad, o, B, float(g.half_size), float(H_MIN), float(H_MAX), i, K, v, f, ok, above),
                     range(K)))
     out = dict(n=n, valid=valid, vec=np.zeros((n, n, 3)), flux=np.zeros((n, n)), ok=np.zeros((n, n), bool))
     out["vec"][valid], out["flux"][valid], out["ok"][valid] = v, f, ok
+    full, area = (2 * g.half_size) ** 2, _areas(n)
+    out["roots"], out["above"] = np.full((n, n), np.nan), np.full((n, n), np.nan)               # per cm2; nan = no value
+    out["roots"][valid] = np.where(area >= MIN_AREA * full, _in_cells(g, pos[:, 0].astype(np.float64)) / np.maximum(area, 1e-12) / 1e4, np.nan)
+    out["above"][valid] = above / full / 1e4
     return out
 
 
 def cell_sources(positions, source, r):
-    """(n, n) int8: 0 / 1 = most strands rooted in the cell are A's / B's, -1 = no roots. By the nearest cell in 3D (the
+    """(n, n) int8: the source (0, 1, ...) of most strands rooted in the cell, -1 = no roots. By the nearest cell in 3D (the
     app's root_uv is not in ScalpGrid's uv convention, and strand files may have none)"""
     from scipy.spatial import cKDTree
     from hair_algorithms.update_contour.grid import uv_to_rc
     v = r["valid"]
     i = cKDTree(uv_to_rc(grid(r["n"]).grid_pos)[v]).query(positions[:, 0])[1]
-    cnt = np.stack([np.bincount(i[source == k], minlength=int(v.sum())) for k in (0, 1)])
+    cnt = np.stack([np.bincount(i[source == k], minlength=int(v.sum())) for k in range(max(int(source.max(initial=0)) + 1, 2))])
     out = np.full(v.shape, -1, np.int8)
-    out[v] = np.where(cnt.sum(0) > 0, cnt[1] > cnt[0], -1)
+    out[v] = np.where(cnt.sum(0) > 0, cnt.argmax(0), -1)
     return out
 
 
 def _seam_edges(src):
-    """cell edges between A's and B's cells -> [((col, row), (col, row))] in cell units"""
+    """cell edges between the cells of different sources -> [((col, row), (col, row))] in cell units"""
     e = []
     for (r, c) in np.argwhere((src[:, :-1] >= 0) & (src[:, 1:] >= 0) & (src[:, :-1] != src[:, 1:])):
         e.append(((c + 1, r), (c + 1, r + 1)))
@@ -170,7 +213,7 @@ def _seam_edges(src):
 
 
 def stats(r, src):
-    """mean |div| of the hair's cells and of the cells along the junction (a 4-neighbor from the other hair)"""
+    """mean |div| and densities of the hair's cells and of the cells along the junction (a 4-neighbor from the other hair)"""
     d, ok = np.abs(r["flux"]), r["ok"] & (src >= 0)
     seam = np.zeros_like(ok)
     for ax in (0, 1):
@@ -182,15 +225,20 @@ def stats(r, src):
         else:
             seam[:-1] |= x
             seam[1:] |= x
+    den = {}
+    for k in ("roots", "above"):
+        x, has = r[k], np.isfinite(r[k]) & (src >= 0)
+        den[k] = [float(x[q].mean()) if q.any() else None for q in (has & seam, has & ~seam)]     # [junction, the rest]
     seam &= ok
     rest = ok & ~seam
     m = lambda q: float(d[q].mean()) if q.any() else None  # noqa: E731
     f = lambda q: float((d[q] > EDGE).mean()) if q.any() else None  # noqa: E731
-    return dict(n=r["n"], seam_cells=int(seam.sum()), seam=m(seam), rest=m(rest), seam_high=f(seam), rest_high=f(rest))
+    return dict(n=r["n"], seam_cells=int(seam.sum()), seam=m(seam), rest=m(rest), seam_high=f(seam), rest_high=f(rest), **den)
 
 
-def images(r, src, col_a, col_b, cell=28):
-    """(arrows of the in-plane flow, root -> tip, length = how well the cell's strands agree, in the source's color;
+def images(r, src, cols, cell=28):
+    """(arrows of the in-plane flow, root -> tip, length = how well the cell's strands agree, in the source's color
+    cols[source];
     |div| 0..1 in magma), both with the junction's cell edges; black background, gray = the scalp's outline"""
     n = r["n"]
     up = lambda a: cv2.resize(a, (n * cell, n * cell), interpolation=cv2.INTER_NEAREST)  # noqa: E731
@@ -199,7 +247,7 @@ def images(r, src, col_a, col_b, cell=28):
     div = cv2.applyColorMap((d * 255).astype(np.uint8), cv2.COLORMAP_MAGMA)[..., ::-1]
     div = up(np.ascontiguousarray(np.where(r["ok"][..., None], div, 0).astype(np.uint8)))
     arr = np.zeros_like(div)
-    pal = {0: col_a, 1: col_b, -1: (110, 110, 110)}
+    pal = {**dict(enumerate(cols)), -1: (110, 110, 110)}
     q = lambda x: int(round(x * 16))  # noqa: E731       (sub-pixel coordinates: shift = 4)
     for i, c in np.argwhere(r["valid"]):
         x, y = r["vec"][i, c, 0], -r["vec"][i, c, 1]        # t1 = +col, t2 = -row
@@ -215,3 +263,23 @@ def images(r, src, col_a, col_b, cell=28):
         for a, b in _seam_edges(src):
             cv2.line(im, tuple(int(v) * cell for v in a), tuple(int(v) * cell for v in b), col, 2)
     return arr, div
+
+
+def densities(r, src, cell=28):
+    """roots and above as images like images()' |div| (viridis, black = no value) -> {name: dict(img, max)}; the color scale
+    ends at a round number, so that hairs of similar density get the same one"""
+    n, out = r["n"], {}
+    up = lambda a: cv2.resize(a, (n * cell, n * cell), interpolation=cv2.INTER_NEAREST)  # noqa: E731
+    hull, _ = cv2.findContours(up(r["valid"].astype(np.uint8)), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    for k in ("roots", "above"):
+        x, has = r[k], np.isfinite(r[k])
+        p = max(float(np.percentile(x[has], 98)) if has.any() else 0.0, 1e-6)
+        e = 10.0 ** np.floor(np.log10(p))
+        top = next(m * e for m in (1, 1.5, 2, 3, 5, 7, 10) if m * e >= p * 0.999)
+        im = cv2.applyColorMap((np.clip(np.nan_to_num(x) / top, 0, 1) * 255).astype(np.uint8), cv2.COLORMAP_VIRIDIS)[..., ::-1]
+        im = up(np.ascontiguousarray(np.where(has[..., None], im, 0).astype(np.uint8)))
+        cv2.drawContours(im, hull, -1, (90, 90, 96), 1, cv2.LINE_AA)
+        for a, b in _seam_edges(src):
+            cv2.line(im, tuple(int(v) * cell for v in a), tuple(int(v) * cell for v in b), (255, 255, 255), 2)
+        out[k] = dict(img=im, max=float(top))
+    return out

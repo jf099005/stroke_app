@@ -102,19 +102,30 @@ class SeamPanel {
   }
 }
 
-// flow field on the scalp and its |div| (strokeapp/flow.py): tabs = the fused hair (computed after every fusion) / A / B alone
+// flow field on the scalp and, as tabs of the second image, its |div| / the density of the roots / of the hair above the scalp
+// (strokeapp/flow.py); tabs of the panel = the fused hair (computed after every fusion) / A / B alone
+const FLOW_MAPS = {
+  div: {name: "|div|", title: "流向不連續的程度", bar: "#000004,#51127c,#b73779,#fc8961,#fcfdbf", line: "藍線",
+        text: "越亮 = 流向越不連續（分線、髮旋、接不順的地方）"},
+  roots: {name: "髮根密度", title: "每平方公分頭皮的髮根數", line: "白線", text: "每平方公分頭皮有幾根髮根；黑 = 頭皮邊緣、面積太小不計"},
+  above: {name: "上方頭髮密度", title: "頭皮上方經過的髮絲數（不論髮根在哪裡）", line: "白線", text: "每格頭皮正上方（沿法向 40 cm 內）經過的髮絲數，包含從別處垂過來的 ÷ 截面積"},
+};
 class FlowPanel {
   constructor(el, opt) {                        // opt: name (api), params()
     this.opt = opt; this.busy = false; this.again = false; this.on = false; this.tab = "fused";
     el.style.width = "calc(2 * var(--s) + 48px)";            // two panels wide
     const im = "width:100%;display:block;background:#000;aspect-ratio:1";
-    el.innerHTML = `<h3>頭皮向量場與 |div| <span class="tabs"><button data-f="fused" class="on">融合結果</button><button data-f="a" disabled title="載入時的髮型 A，未融合">A</button><button data-f="b" disabled title="載入時的髮型 B，未融合">B</button></span><span class="grow"></span><span class="hint" style="font-weight:400;color:var(--dim);font-size:12px">上 = 額頭，下 = 後腦，左 = 照片的右側</span></h3>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+    el.innerHTML = `<h3>頭皮向量場 / 密度 <span class="tabs"><button data-f="fused" class="on">融合結果</button><button data-f="a" disabled title="載入時的髮型 A，未融合">A</button><button data-f="b" disabled title="載入時的髮型 B，未融合">B</button></span><span class="grow"></span><span class="hint" style="font-weight:400;color:var(--dim);font-size:12px">上 = 額頭，下 = 後腦，左 = 照片的右側</span></h3>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;align-items:center">
+        <div style="color:var(--dim)">向量場</div><div class="tabs">${Object.entries(FLOW_MAPS).map(([k, m]) => `<button data-m="${k}" title="${m.title}">${m.name}</button>`).join("")}</div>
         <div><img style="${im}" alt=""><div style="color:var(--dim);font-size:12px;margin-top:4px">向量場：每格髮絲的平均方向（髮根 → 髮尾），顏色 = 來源（A / B 色），越短 = 方向越不一致或越垂直頭皮；白線 = A / B 交界</div></div>
-        <div><img style="${im}" alt=""><div style="color:var(--dim);font-size:12px;margin-top:4px">|div|：0 <span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,#000004,#51127c,#b73779,#fc8961,#fcfdbf)"></span> ≥ 1，越亮 = 流向越不連續（分線、髮旋、接不順的地方）；藍線 = A / B 交界</div></div>
+        <div><img style="${im}" alt=""><div class="mcap" style="color:var(--dim);font-size:12px;margin-top:4px"></div></div>
       </div><div class="stats"></div>`;
     this.imgs = el.querySelectorAll("img"); this.stats = el.querySelector(".stats"); this.stats.textContent = "尚未融合";
-    this.tabs = el.querySelectorAll("[data-f]");
+    this.tabs = el.querySelectorAll("[data-f]"); this.mcap = el.querySelector(".mcap"); this.maps = el.querySelectorAll("[data-m]");
+    this.res = null; this.map = "div";                        // the shown answer of the server: it has all three maps
+    for (const b of this.maps) b.onclick = () => { this.map = b.dataset.m; this.paint(); };
+    this.paint();
     for (const b of this.tabs) b.onclick = () => {
       this.tab = b.dataset.f; for (const x of this.tabs) x.classList.toggle("on", x === b); this.refresh();
     };
@@ -123,21 +134,31 @@ class FlowPanel {
   loaded(a, b) {                                // which hairs are loaded (called after every load)
     this.tabs[1].disabled = !a; this.tabs[2].disabled = !b; if (this.tab !== "fused") this.refresh();
   }
+  paint() {
+    const k = this.map, m = FLOW_MAPS[k], r = this.res;
+    for (const b of this.maps) b.classList.toggle("on", b.dataset.m === k);
+    const top = k === "div" ? " ≥ 1" : r ? ` ≥ ${+r.r[k].max.toPrecision(3)} 根/cm²` : " 多";
+    this.mcap.innerHTML = `${m.name}：0 <span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,${m.bar || "#440154,#3b528b,#21918c,#5ec962,#fde725"})"></span>${top}，${m.text}；${m.line} = A / B 交界`;
+    if (!r) { for (const i of this.imgs) i.removeAttribute("src"); this.stats.textContent = "尚未融合"; return; }
+    const s = r.r.stats, whole = r.name ? `髮型 ${r.name} 整頭` : "其他格";
+    this.imgs[0].src = r.r.flow; this.imgs[1].src = k === "div" ? r.r.div : r.r[k].img;
+    const t = (m, h) => m == null ? "—" : `平均 ${m.toFixed(3)}，> 0.3 的格子 ${(100 * h).toFixed(1)} %`, u = v => v == null ? "—" : `平均 ${v.toFixed(0)} 根/cm²`;
+    const [seam, rest] = k === "div" ? [t(s.seam, s.seam_high), t(s.rest, s.rest_high)] : s[k].map(u);
+    const ratio = k !== "div" && s[k][0] != null && s[k][1] ? `（其他格的 ${(100 * s[k][0] / s[k][1]).toFixed(0)} %）` : "";
+    this.stats.textContent = (r.name ? "" : s.seam_cells ? `交界格（${s.seam_cells} 格）${m.name} ${seam}${ratio}\n` : "沒有 A / B 交界\n") +
+      `${whole} ${m.name} ${rest}\n${s.n} × ${s.n} 格 · 計算 ${s.ms} ms`;
+  }
   async refresh() {
     if (this.busy) { this.again = true; return; }
     const tab = this.tab;
     if (tab === "fused" && !this.on) {
-      for (const i of this.imgs) i.removeAttribute("src");
-      this.stats.textContent = "尚未融合"; return;
+      this.res = null; this.paint(); return;
     }
     this.busy = true; this.again = false;
     try {
-      const q = this.opt.params(), r = await api(this.opt.name, {...q, flow: tab}), s = r.stats;
+      const q = this.opt.params(), r = await api(this.opt.name, {...q, flow: tab});
       if (tab !== this.tab || (tab === "fused" && q.tab !== this.opt.params().tab)) throw null;         // switched meanwhile: the next round shows the new tab
-      this.imgs[0].src = r.flow; this.imgs[1].src = r.div;
-      const t = (m, h) => m == null ? "—" : `平均 ${m.toFixed(3)}，> 0.3 的格子 ${(100 * h).toFixed(1)} %`;
-      this.stats.textContent = tab !== "fused" ? `髮型 ${tab.toUpperCase()} 整頭 |div| ${t(s.rest, s.rest_high)}\n${s.n} × ${s.n} 格 · 計算 ${s.ms} ms` : (s.seam_cells ? `交界格（${s.seam_cells} 格）|div| ${t(s.seam, s.seam_high)}\n` : "沒有 A / B 交界\n") +
-        `其他格 |div| ${t(s.rest, s.rest_high)}\n${s.n} × ${s.n} 格 · 計算 ${s.ms} ms`;
+      this.res = {r, name: tab === "fused" ? "" : [...this.tabs].find(b => b.dataset.f === tab).textContent}; this.paint();
     } catch (e) { if (e) status(e.message, true); }
     this.busy = false;
     if (this.again) this.refresh();
@@ -168,14 +189,23 @@ class PermHeadPanel {
   }
 }
 
-// the baseline of the 精修 menu (fusion.KUNG): its own fusion (strokeapp/kung.py), so no strand limit and no extra Gaussian mask
-const KUNG = "base(kung)", isKung = () => $("preset").value === KUNG;
-function syncPreset() { $("latent").disabled = isKung(); $("maxs").disabled = isKung() || $("preset").value === "none"; }
+// the baselines of the 精修 menu (fusion.BASES): their own fusion (strokeapp/kung.py, haircs.py), so no strand limit and no extra Gaussian mask
+const BASES = ["base(kung)", "base(haircs)", "base(haircs-mask)", "base(haircs-cut)"], isBase = () => BASES.includes($("preset").value);
+function syncPreset() { for (const k of ["rescue", "parting"]) if ($(k)) $(k).disabled = isBase(); $("latent").disabled = isBase(); $("maxs").disabled = isBase() || $("preset").value === "none"; }
 function kungText(k) {
   if (!k) return "";
   const t = {diffusion: "DiffLocks 原始貼圖", encoded: "由髮絲編碼"};
   return `\nbase(kung)：全部髮絲重新取樣解碼（上面的 A、B 根數依髮根在不在 mask 內計） · 潛在貼圖：底 = ${t[k.textures[0]]}、提供 = ${t[k.textures[1]]} · 混合帶 ${k.blended} 根 · 模糊後 mask 最大值 ${k.max_weight.toFixed(2)} · ` +
     `穿過頭的髮絲 ${k.through_head} 根（原方法不修正） · ${(k.ms / 1000).toFixed(1)} s`;
+}
+
+function haircsText(h, preset) {
+  if (!h) return "";
+  const y = h.synth;
+  return `\n${preset}：` + (h.regions_zh ? `替換語意區 ${h.regions_zh.join("、") || "（無）"}` : `替換區 = ${preset === "base(haircs-mask)" ? "圈選的 mask" : "放置區域"}（不分語意區）`) +
+    ` · 導線 底 ${h.guides[0]}（移除 ${h.guides_removed}）、提供 ${h.guides[1]}（匯入 ${h.guides_imported}，方向不合刪除 ${h.guides_rejected}） · ` +
+    (y ? `全部髮絲重新合成（wrapper ${(y.ms_wrap / 1000).toFixed(0)} s、合成 ${(y.ms_synth / 1000).toFixed(0)} s，導線平均移動 ${y.guide_moved_mm.toFixed(1)} mm） · ` : `空缺處由鄰近導線補長 ${h.grown} 根 · `) +
+    `穿過頭的髮絲 ${h.through_head} 根（原方法不修正） · ${(h.ms / 1000).toFixed(1)} s`;
 }
 
 // " · wisp ..." of a prediction's stats (live.Session.predict_multi with wisps), "" without

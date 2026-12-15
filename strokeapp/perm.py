@@ -113,14 +113,14 @@ def _resample_fast(P, n):
 
 # ---------------------------------------------------------------- seam
 def seam_dist(positions, source):
-    """(N,) distance (cm) of each strand's root to the seam = to the nearest root of the other source (inf: one source)"""
+    """(N,) distance (cm) of each strand's root to the seam = to the nearest root of another source (inf: one source)"""
     from scipy.spatial import cKDTree
     r, source = np.asarray(positions)[:, 0], np.asarray(source)
     d = np.full(len(r), np.inf)
-    a, b = source == 0, source != 0
-    if a.any() and b.any():
-        d[a] = cKDTree(r[b]).query(r[a])[0] * 100
-        d[b] = cKDTree(r[a]).query(r[b])[0] * 100
+    labels = np.unique(source)
+    for c in labels if len(labels) > 1 else ():
+        a = source == c
+        d[a] = cKDTree(r[~a]).query(r[a])[0] * 100
     return d
 
 
@@ -132,11 +132,11 @@ def seam_weight(d, band):
 
 def seam_diff(positions, source, d):
     """how different the hair is across the seam (cm): strands rooted within SEAM_CM of it vs the nearest strand of the
-    other source, mean distance of their points relative to the root"""
+    another source, mean distance of their points relative to the root"""
     from scipy.spatial import cKDTree
     X, source = np.asarray(positions), np.asarray(source)
     out = []
-    for c in (0, 1):
+    for c in np.unique(source):
         i, j = np.flatnonzero((source == c) & (d < SEAM_CM)), np.flatnonzero(source != c)
         if len(i) and len(j):
             j = j[cKDTree(X[j, 0]).query(X[i, 0])[1]]
@@ -187,7 +187,7 @@ def _worker(prog=None):
 
 
 def refine(positions, prog=None, log=print, source=None, band=None, **opts):
-    """project() the whole hair; band (cm, needs source (N,) 0 / 1): use Perm's strands only near the A / B seam, i.e.
+    """project() the whole hair; band (cm, needs source (N,) int): use Perm's strands only near the A / B seam, i.e.
     blend every strand with its original by seam_weight (strands farther than band stay exactly as they were)
     -> (positions (N, P, 3), info)"""
     P = np.asarray(positions, np.float32)

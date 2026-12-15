@@ -6,3 +6,5 @@
 研究本身（資料、筆畫模擬、模型、訓練、checkpoint）都在 `../stroke_highlight`，這裡只 import、不修改它（也不改 `../highlighting`）；
 需要研究端的新功能時，到該專案依它的規則加。本專案只負責：髮型檔載入、互動推論的快取 / 延遲、預覽與網頁。
 用法看 README。
+
+實驗進度：先讀 `SUMMARY.md`（目前狀態）與 `checkpoints.md`（可用版本），過程在 `LOG.md`（只往後加）。
