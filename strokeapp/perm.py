@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import threading
+import uuid
 import time
 
 import numpy as np
@@ -40,10 +41,14 @@ STAGES = ("perm_fit", "perm_warm", "perm_proj", "perm_dec")
 STAGE_NAMES = dict(perm_fit="Perm 貼圖擬合", perm_warm="Perm 投影（θ）", perm_proj="Perm 投影（θ, β）",
                    perm_dec="Perm 解碼")
 
-_W = None
-_WLOCK = threading.Lock()
+# worker processes: several fusions (result tabs) may run at once, each projection takes an idle worker; at most
+# WORKERS processes (each keeps Perm on the GPU, ~2-4 GB while projecting), more requests wait for one to be free
+WORKERS = max(int(os.environ.get("STROKEAPP_PERM_WORKERS", "1")), 1)
+_IDLE, _NW = [], 0
+_WCOND = threading.Condition()
 _ALIGN = None
 _LAST = None                     # (key, positions, info) of the last projection
+_LLOCK = threading.Lock()
 SEAM_CM = 0.5                    # seam_diff: strands rooted this close to the seam
 
 
@@ -176,14 +181,43 @@ class _Worker:
             pass
 
 
-def _worker(prog=None):
-    global _W
-    with _WLOCK:
-        if _W is None or not _W.alive():
+def _acquire(prog=None):
+    """an idle worker (started when there are fewer than WORKERS); waits while all are busy (stage perm_queue)"""
+    global _NW
+    with _WCOND:
+        while True:
+            while _IDLE:
+                w = _IDLE.pop()
+                if w.alive():
+                    return w
+                _NW -= 1
+            if _NW < WORKERS:
+                _NW += 1
+                break
             if prog is not None:
-                prog.begin("perm_load")
-            _W = _Worker()
-        return _W
+                prog.begin("perm_queue")
+            _WCOND.wait()
+    try:
+        if prog is not None:
+            prog.begin("perm_load")
+        return _Worker()
+    except BaseException:
+        with _WCOND:
+            _NW -= 1
+            _WCOND.notify()
+        raise
+
+
+def _release(w, ok):
+    """back to the pool; a worker that failed mid-request (its protocol state unknown) is killed"""
+    global _NW
+    with _WCOND:
+        if ok and w.alive():
+            _IDLE.append(w)
+        else:
+            w.close()
+            _NW -= 1
+        _WCOND.notify()
 
 
 def refine(positions, prog=None, log=print, source=None, band=None, **opts):
@@ -225,11 +259,14 @@ def project(positions, prog=None, log=print, **opts):
     P = np.ascontiguousarray(positions, np.float32)
     o = dict(DEFAULTS, **{k: v for k, v in opts.items() if v is not None})
     key = (hashlib.sha1(P).hexdigest(), P.shape, tuple(sorted(o.items())))
-    if _LAST is not None and _LAST[0] == key:
+    with _LLOCK:
+        last = _LAST
+    if last is not None and last[0] == key:
         log("perm: same hair and settings, the last projection is reused")
-        return _LAST[1], dict(_LAST[2], ms=0, cached=True)
+        return last[1], dict(last[2], ms=0, cached=True)
     Y, info = _project(P, prog, log, **o)
-    _LAST = key, Y, info
+    with _LLOCK:
+        _LAST = key, Y, info
     return Y, info
 
 
@@ -245,25 +282,35 @@ def _project(positions, prog=None, log=print, **opts):
     N, K = P.shape[:2]
     s, R, t = align()
     X = _resample_fast(P, N_PERM) * s @ R.T + t
-    w = _worker(prog)
     tmp = os.path.join(DATA, "perm_tmp")
     os.makedirs(tmp, exist_ok=True)
-    fin, fout = os.path.join(tmp, "in.npz"), os.path.join(tmp, "out.npz")
+    tag = uuid.uuid4().hex[:12]                                  # one pair of files per request (requests may overlap)
+    fin, fout = os.path.join(tmp, f"in_{tag}.npz"), os.path.join(tmp, f"out_{tag}.npz")
     np.savez(fin, positions=X.astype(np.float32))
-    if prog is not None:
-        prog.begin("perm_fit")
-    w.p.stdin.write(json.dumps(dict(o, **{"in": fin, "out": fout})) + "\n")
-    w.p.stdin.flush()
-    while True:
-        m = w.read()
-        if "error" in m:
-            raise RuntimeError(f"perm: {m['error']}")
-        if m.get("done"):
-            info = m["info"]
-            break
-        if prog is not None and m.get("stage"):
-            prog.begin(m["stage"])
-    Y = np.load(fout)["positions"].astype(np.float64)
+    w, ok = _acquire(prog), False
+    try:
+        if prog is not None:
+            prog.begin("perm_fit")
+        w.p.stdin.write(json.dumps(dict(o, **{"in": fin, "out": fout})) + "\n")
+        w.p.stdin.flush()
+        while True:
+            m = w.read()
+            if "error" in m:
+                ok = True                                        # the worker answered: it is still in step
+                raise RuntimeError(f"perm: {m['error']}")
+            if m.get("done"):
+                info, ok = m["info"], True
+                break
+            if prog is not None and m.get("stage"):
+                prog.begin(m["stage"])
+        Y = np.load(fout)["positions"].astype(np.float64)
+    finally:
+        _release(w, ok)
+        for f in (fin, fout):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
     Y = ((Y - t) @ R) / s                                       # back to DiffLocks coordinates
     Y = _resample_fast(Y, K)
     Y[:, 0] = P[:, 0]                                            # exact roots (the decoded root is the input root)

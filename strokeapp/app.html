@@ -41,6 +41,7 @@
   <div class="f"><label>髮型檔</label><input id="spec" type="text" list="speclist" placeholder="DiffLocks 資料夾 / strands .npz / sample:&lt;id&gt;"></div>
   <datalist id="speclist"></datalist>
   <div class="f"><span class="lab"></span><button id="pick" title="從髮型資料夾挑選，或選最近使用的髮型">📂 選擇…</button><button id="load" class="primary wide">載入</button></div>
+  <div class="f"><span class="lab"></span><button id="opensaved" class="wide" title="重新打開「儲存結果」存下的資料夾：載入同一個髮型、照片、模型，放回各視角的筆畫與推論參數，再推論一次">📁 載入存檔…</button></div>
   <div class="f"><label title="無 crop.json 時">照片</label><input id="image" type="text" placeholder="/path/to/photo.jpg（選填）"><button id="pickimg" title="從髮型資料夾挑選照片">📂</button></div>
   <div class="f"><label>模型</label><select id="run"></select></div>
 
@@ -354,13 +355,17 @@ function recolorMask(img, color) {
   x.putImageData(d, 0, 0); return c;
 }
 $("save").onclick = async () => {
-  try { const r = await api("save", params()); status("saved " + r.dir); } catch (e) { status(e.message, true); }
+  try { const r = await saveAs("live", "save", params()); if (r) status("saved " + r.dir); } catch (e) { status(e.message, true); }
 };
 $("load").onclick = async () => {
   const spec = $("spec").value.trim(); if (!spec) return;
   status("loading " + spec + " ...（首次載入約數秒）"); document.body.classList.add("busy");
   try {
-    const r = await api("load", {spec, image: $("image").value.trim() || null, run: $("run").value, wisps: +$("wisps").value});
+    await afterLoad(await api("load", {spec, image: $("image").value.trim() || null, run: $("run").value, wisps: +$("wisps").value, ...selParams()}));
+  } catch (e) { status(e.message, true); }
+  document.body.classList.remove("busy");
+};
+async function afterLoad(r) {            // a hair was loaded (載入 / 載入存檔): reset the strokes and the views
     loaded = r; last = null; preciseImg = null; undo = [];
     for (const y of Object.keys(masks)) delete masks[y];
     dyaw = 0; dview = null; mask = maskOf(0); mctx = mask.getContext("2d");
@@ -376,9 +381,79 @@ $("load").onclick = async () => {
     status(`loaded ${r.name}（${r.info.image || ""}）`);
     view();
     api("list").then(fillSpecList).catch(() => {});
+}
+
+// ---------------------------------------------------------------- reopen a save (its input: hair, photo, model, strokes, settings)
+const setVal = (el, v) => {               // a <select> gets the value as a new option if it has none
+  v = String(v);
+  if (el.tagName === "SELECT" && ![...el.options].some(o => o.value === v)) el.add(new Option(v, v));
+  el.value = v;
+};
+async function loadSaved(dir) {
+  status("載入存檔 " + dir + " ..."); document.body.classList.add("busy");
+  try {
+    const r = await api("load_saved", {dir}), S = r.saved, p = S.predict;
+    $("spec").value = S.spec; $("image").value = S.image || ""; setVal($("run"), r.run);
+    if (p.threshold != null) { $("thr").value = p.threshold; $("thr").oninput(); }
+    setVal($("wisps"), p.wisps || 0);
+    if ($("one").classList.contains("on") !== !!p.one_region)
+      $("one").textContent = "單一區域：" + ($("one").classList.toggle("on") ? "開" : "關");
+    setVal($("sel"), p.sel || "net"); if (p.n_parts) setVal($("parts"), p.n_parts);
+    $("parts").disabled = selMode() !== "geo";
+    if (S.color) $("color").value = S.color;
+    $("base_on").checked = !!p.base; if (p.base) $("basecol").value = p.base;
+    if (S.mode) $("mode").value = S.mode;
+    await afterLoad(r);
+    for (const [y, url] of Object.entries(S.strokes)) {
+      const im = new Image(); im.src = url; await im.decode();
+      const c = maskOf(+y).getContext("2d"); c.clearRect(0, 0, 512, 512); c.drawImage(im, 0, 0);
+    }
+    fillDyaw(); updateTint(); updateCount();
+    await predict(true);
+    const warn = [S.note, S.missing.length ? `舊存檔沒有記錄 ${S.missing.join(" / ")}，用目前的設定` : null].filter(Boolean);
+    status(`已載入存檔 ${dir.split("/").pop()}` + (warn.length ? "（" + warn.join("；") + "）" : ""), warn.length > 0);
   } catch (e) { status(e.message, true); }
   document.body.classList.remove("busy");
-};
+}
+async function pickSaved() {              // dialog: the saves in a folder (default: the last save folder of this page)
+  let dir = ""; try { dir = localStorage["saveDir_live"] || ""; } catch (e) {}
+  const d = document.createElement("dialog"); d.className = "savedlg";
+  d.innerHTML = `<form method="dialog"><b>載入存檔（主頁）</b>
+    <label>資料夾<span style="display:flex;gap:6px"><input type="text" class="sdir" spellcheck="false" style="flex:1"><button type="button" class="go">列出</button></span></label>
+    <style>.savedlg .slist, .savedlg .slist div { display:block; }</style>
+    <div class="slist" style="max-height:50vh;overflow:auto;border:1px solid var(--line);border-radius:5px"></div>
+    <label>或直接輸入存檔資料夾<input type="text" class="spath" spellcheck="false" placeholder="data/app/20261216_…"></label>
+    <div><span class="grow"></span><button value="cancel">取消</button><button value="ok" class="ok">載入</button></div></form>`;
+  document.body.appendChild(d);
+  const fd = d.querySelector(".sdir"), fl = d.querySelector(".slist"), fp = d.querySelector(".spath");
+  const fmt = y => (y > 0 ? "+" : "") + y + "°";
+  const list = async () => {
+    fl.innerHTML = `<div style="padding:8px;color:var(--dim)">讀取中…</div>`;
+    try {
+      const r = await api("saved_list", {dir: fd.value}); fd.value = r.dir;
+      fl.innerHTML = r.items.length ? "" : `<div style="padding:8px;color:var(--dim)">這個資料夾沒有主頁的存檔</div>`;
+      for (const it of r.items) {
+        const row = document.createElement("div");
+        row.style.cssText = "padding:5px 8px;cursor:pointer;border-bottom:1px solid var(--line)";
+        row.innerHTML = `<div></div><div style="color:var(--dim);font-size:11px"></div>`;
+        row.children[0].textContent = it.name;
+        row.children[1].textContent = `${new Date(it.mtime * 1000).toLocaleString()} · ${it.hair} · ${it.run || "?"} · 筆畫 ${it.views.map(fmt).join(", ")}` +
+          (it.has_params ? "" : " · 舊存檔（無門檻）");
+        row.title = it.dir + (it.image ? "\n照片：" + it.image : "");
+        row.onclick = () => { for (const x of fl.children) x.style.background = ""; row.style.background = "#3a3420"; fp.value = it.dir; };
+        row.ondblclick = () => { fp.value = it.dir; d.close("ok"); };
+        fl.appendChild(row);
+      }
+    } catch (e) { fl.innerHTML = ""; const m = document.createElement("div"); m.style.cssText = "padding:8px;color:#ff7a7a"; m.textContent = e.message; fl.appendChild(m); }
+  };
+  fd.value = dir; d.querySelector(".go").onclick = list;
+  fd.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); list(); } });
+  d.showModal(); list();
+  const ok = await new Promise(res => d.addEventListener("close", () => res(d.returnValue === "ok")));
+  const path = fp.value.trim(); d.remove();
+  if (ok && path) loadSaved(path);
+}
+$("opensaved").onclick = pickSaved;
 $("spec").addEventListener("keydown", e => { if (e.key === "Enter") $("load").onclick(); });
 $("pick").onclick = async () => {
   const r = await openPicker({kind: "hair"}); if (!r) return;

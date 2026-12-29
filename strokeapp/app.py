@@ -2,7 +2,7 @@
 
     bash run.sh [--run SL_s2] [--hair <spec>] [--image <photo>] [--port 7860] [--host 127.0.0.1] [--open]
 
-Open http://127.0.0.1:7860 . Hair specs (strokeapp.hairsrc): a DiffLocks folder / strand .npz (listed from
+Open http://127.0.0.1:7860 (= drag fusion, drag.html; this single-hair page is at /live, fusion at /fusion). Hair specs (strokeapp.hairsrc): a DiffLocks folder / strand .npz (listed from
 ../stroke_highlight/data/difflocks_mono, ../highlighting/reconstruction/data/difflocks/{real,synth}, data/hairs) or sample:<id> (GT hair
 of a dataset sample, with GT metrics). A strand file without crop.json needs the photo it belongs to (image path).
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import contextlib
 import io
 import json
 import os
@@ -32,7 +33,7 @@ import numpy as np
 from PIL import Image
 
 from stroke import common as C
-from strokeapp import chain, flow, fusion, hairsrc, live, raster, thumbs
+from strokeapp import chain, flow, fusion, gptexport, hairsrc, holefill, live, raster, scalpflow, thumbs
 
 HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.html")
 FUSION_HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fusion.html")
@@ -103,11 +104,25 @@ def view_runs():
     return sorted(out, key=lambda r: (DEFAULT_RUNS.index(r) if r in DEFAULT_RUNS else len(DEFAULT_RUNS), r))
 
 
+# q.holefill -> strokeapp.holefill.fill options ("" = off)
+HOLEFILL_MODES = dict(latent=dict(space="latent", base="best", edit="field"),      # the default
+                      latent_none=dict(space="latent", base="best", edit="none"),
+                      latent_grad=dict(space="latent", base="best", edit="grad"),
+                      **{"3d": dict(space="3d")})
+
+
 def b64img(a, fmt=".jpg"):
     if a is None:
         return None
     ok, buf = cv2.imencode(fmt, cv2.cvtColor(np.ascontiguousarray(a), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
     return f"data:image/{'jpeg' if fmt == '.jpg' else 'png'};base64," + base64.b64encode(buf.tobytes()).decode()
+
+
+def b64img_rgba(a):
+    """(H, W, 4) uint8 -> PNG data URL (keeps the alpha channel)"""
+    buf = io.BytesIO()
+    Image.fromarray(a, "RGBA").save(buf, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
 def dataurl_mask(s):
@@ -137,12 +152,31 @@ def heat(p, hair=None):
     return c
 
 
+def _flow_betas(q):
+    """q.flow_beta = the seam flow's target betas (strokeapp.seamflow.betas, beta_0 = 1): base = the root cell only (k = 0);
+    const = q.flow_k cells, beta_1..k = q.flow_bv; geom = beta_i = beta_{i-1} * q.flow_r (beta_1 = r). Absent: the defaults"""
+    kind = q.get("flow_beta") or ""
+    if not kind:
+        return {}
+    if kind == "base":
+        return dict(topk=0)
+    k = int(q.get("flow_k") or 0) or None
+    if kind == "const":
+        return dict(topk=k, beta_kind="const", beta=float(q.get("flow_bv") or 0) or None)
+    if kind == "geom":
+        r = float(q.get("flow_r") or 0.5)
+        return dict(topk=k, beta_kind="geom", beta=r, beta_step=r)
+    raise ValueError("flow_beta: base / const / geom")
+
+
 class App:
-    def __init__(self, run="SL_s2", device="cuda"):
+    def __init__(self, run="SL_s2", device="cuda", parallel=4):
         self.models, self.sessions = {}, {}
         self.run, self.device = run, device
         self.s = None             # current session
         self.r = None             # last prediction
+        self.image_arg = None     # the photo given when the current hair was loaded (meta.json: load_image)
+        self.pargs = {}           # its parameters (threshold, wisps, one_region, sel, n_parts, base)
         self.stroke = None
         self.strokes = {}         # yaw -> stroke mask of the last prediction
         self.lock = threading.Lock()
@@ -151,8 +185,14 @@ class App:
         self.fs, self.fr, self.fst = {}, {}, {}
         # the results of both pages, one per result tab: {tab id: fused hair + its view cache + what it was made from}
         self.results = dict(fusion=collections.OrderedDict(), drag=collections.OrderedDict())
-        self.flock, self.vlock = threading.Lock(), threading.Lock()
-        self.fprog = None         # fusion.Progress of the running / last fusion (polled by the page)
+        self.vlock = threading.Lock()
+        # fusions of different result tabs run at the same time (each in its request's thread), at most `parallel` at
+        # once, the rest wait in line; one tab runs one fusion at a time. The refine (~8 GB of GPU memory) runs one at a
+        # time anyway (fusion._RLOCK), Perm in its own worker processes (perm.WORKERS)
+        self.fsem = threading.BoundedSemaphore(max(int(parallel), 1))
+        self.runs, self.rlock = {}, threading.Lock()    # (page, tab) -> fusion.Progress of its running / last fusion
+        self.active = set()                              # (page, tab) whose fusion runs or waits for a slot
+        self.fprog = None         # the last one started (fusion_progress without a tab)
         self.hviews = {}          # bald head views (scalp texture coordinates), independent of the hairs
 
     def say(self, msg):
@@ -207,6 +247,7 @@ class App:
         with self.lock:
             m = self.model(run)
             self.s, self.run, self.r, self.stroke = self._session(spec, image, m), run, None, None
+            self.image_arg = image                       # the photo given to load (None: crop.json / mono cache)
         h = self.s.hair
         if int(q.get("wisps") or 0):                     # grouped now, so that the first stroke does not wait (~1 s)
             threading.Thread(target=self.s.wisp_ids, args=(int(q["wisps"]),), daemon=True).start()
@@ -317,9 +358,12 @@ class App:
             sts = {int(y): dataurl_mask(u) for y, u in q["strokes"].items()}
         else:
             sts = {0: dataurl_mask(q["stroke"])}
-        r = self.s.predict_multi(sts, float(q.get("threshold", 0.5)), int(q.get("wisps") or 0),
-                                 bool(q.get("one_region")), **self._sel_args(q))
+        args = dict(threshold=float(q.get("threshold", 0.5)), wisps=int(q.get("wisps") or 0),
+                    one_region=bool(q.get("one_region")), **self._sel_args(q))
+        r = self.s.predict_multi(sts, args["threshold"], args["wisps"], args["one_region"], sel=args["sel"],
+                                 n_parts=args["n_parts"])
         self.r, self.strokes = r, sts
+        self.pargs = dict(args, base=q.get("base"))   # the parameters of this prediction (saved in meta.json)
         self.stroke = sts.get(0, np.zeros((512, 512), bool))
         out = self._outputs(q, r)
         out["stats"] = r["stats"]
@@ -336,14 +380,50 @@ class App:
             out.update({k: v for k, v in self._outputs(q, self.r, preview=False).items()})
         return out
 
+    # ------------------------------------------------------------------ where a result is saved (all three pages)
+    # q.save_dir: the folder (default OUT / OUT/fusion / OUT/drag; relative = to this project folder, ~ = home);
+    # q.save_name: the result's own folder in it (default <time>__<hair names>); an existing non-empty one only with q.overwrite
+    def _save_default(self, page, q):
+        """(default folder, default name) of a page's save"""
+        if page == "live":
+            if self.s is None or self.r is None:
+                raise ValueError("nothing to save")
+            hs, sub = [self.s], ""
+        else:
+            hs, sub = self._need(self._result(page, q))["hairs"], page
+        if page == "live":
+            name = hs[0].hair.name.replace("/", "__").replace(" ", "_")
+        else:
+            name = "__".join(x.hair.name.replace("/", "_").replace(" ", "_") for x in hs)[:120]
+        return os.path.join(OUT, sub) if sub else OUT, time.strftime("%Y%m%d_%H%M%S") + "__" + name
+
+    def _save_dir(self, page, q):
+        d, name = self._save_default(page, q)
+        if (q.get("save_dir") or "").strip():
+            d = os.path.expanduser(q["save_dir"].strip())
+            if not os.path.isabs(d):
+                d = os.path.join(os.path.dirname(HERE), d)
+        if (q.get("save_name") or "").strip():
+            name = q["save_name"].strip()
+            if name in (".", "..") or re.search(r"[/\\\x00]", name):
+                raise ValueError(f"檔名不可含 / 或 \\：{name}")
+        od = os.path.normpath(os.path.join(d, name))
+        if os.path.isfile(od):
+            raise ValueError(f"已有同名檔案：{od}")
+        if os.path.isdir(od) and os.listdir(od) and not q.get("overwrite"):
+            raise FileExistsError(f"已存在且不是空資料夾：{od}")
+        os.makedirs(od, exist_ok=True)
+        return od
+
+    def api_save_info(self, q):
+        """the page's default save folder and name (q.page: live / fusion / drag; fusion / drag: q.tab)"""
+        d, name = self._save_default(q.get("page", "live"), q)
+        return dict(dir=d, name=name, root=os.path.dirname(HERE))
+
     def api_save(self, q):
-        if self.s is None or self.r is None:
-            raise ValueError("nothing to save")
+        od = self._save_dir("live", q)
         q = dict(q, win=None)                       # saved previews: never zoomed
         s, r = self.s, self.r
-        name = s.hair.name.replace("/", "__").replace(" ", "_")
-        od = os.path.join(OUT, time.strftime("%Y%m%d_%H%M%S") + "__" + name)
-        os.makedirs(od, exist_ok=True)
         col = hex_rgb(q.get("color", "#ff3399"))
         Image.fromarray(self.stroke.astype(np.uint8) * 255).save(os.path.join(od, "stroke.png"))
         sel = r.get("sel", "net")
@@ -363,11 +443,96 @@ class App:
         np.savez_compressed(os.path.join(od, "pred.npz"), prob=r["prob_raw"].astype(np.float16), selected=r["lab"],
                             hl2d=r["hl2d"] if r["hl2d"] is not None else np.zeros(0))
         json.dump(dict(spec=s.hair.spec, image=s.hair.info.get("image"), run=self.run, color=q.get("color"),
-                       mode=q.get("mode"), stats=r["stats"], info=s.hair.info,
+                       load_image=self.image_arg,
+                       mode=q.get("mode"), base=q.get("base", self.pargs.get("base")), predict=self.pargs,
+                       stats=r["stats"], info=s.hair.info,
                        sel=sel, stroke_views={str(y): s.stroke_view(y, sel)["src"] for y, st in self.strokes.items() if st.any()}), open(os.path.join(od, "meta.json"), "w"),
                   indent=1)
         self.say(f"saved {od}")
         return dict(dir=od)
+
+    # ------------------------------------------------------------------ reopen a saved main-page result (input side)
+    def _saved_root(self, q):
+        d = os.path.expanduser((q.get("dir") or "").strip()) or OUT
+        return d if os.path.isabs(d) else os.path.join(os.path.dirname(HERE), d)
+
+    @staticmethod
+    def _saved_meta(od):
+        """meta.json of a main-page save (None: not one; fusion / drag saves have a / regions instead of spec)"""
+        try:
+            m = json.load(open(os.path.join(od, "meta.json")))
+        except (OSError, ValueError):
+            return None
+        return m if isinstance(m, dict) and m.get("spec") and "regions" not in m and "a" not in m else None
+
+    def api_saved_list(self, q):
+        """main-page saves in q.dir (default data/app), newest first: their folders and what they were made from"""
+        d = self._saved_root(q)
+        if not os.path.isdir(d):
+            raise FileNotFoundError(f"沒有這個資料夾：{d}")
+        out = []
+        for n in os.listdir(d):
+            od = os.path.join(d, n)
+            m = self._saved_meta(od) if os.path.isdir(od) else None
+            if m is None:
+                continue
+            ys = sorted(int(k) for k in (m.get("stroke_views") or {"0": 0}))
+            out.append(dict(name=n, dir=od, mtime=os.path.getmtime(os.path.join(od, "meta.json")), spec=m["spec"],
+                            hair=(m.get("info") or {}).get("name") or m["spec"], image=m.get("image"), run=m.get("run"),
+                            views=ys, has_params=bool(m.get("predict"))))
+        out.sort(key=lambda x: -x["mtime"])
+        return dict(dir=d, items=out[:500])
+
+    def api_load_saved(self, q):
+        """load the hair (+ photo, model) of a main-page save and return its strokes (per drawing view) and settings;
+        the page then predicts again. Saves made before meta.json had `predict`: the settings found in stats
+        (wisps, one region), the threshold is then not known (-> missing)"""
+        od = os.path.expanduser(q["dir"].strip())
+        m = self._saved_meta(od)
+        if m is None:
+            raise ValueError(f"不是主頁的存檔（找不到 meta.json 或不是單一髮型的結果）：{od}")
+        p = dict(m.get("predict") or {})
+        missing = []
+        if not p:
+            st = m.get("stats") or {}
+            p = dict(sel=m.get("sel", "net"), wisps=int((st.get("wisps") or {}).get("n") or 0),
+                     one_region=st.get("region") is not None, base=m.get("base"))
+            missing = ["threshold"] + (["n_parts"] if p["sel"] == "geo" else [])
+        if "load_image" in m:
+            image = m["load_image"]
+        else:                                  # older saves: `image` is info["image"], the photo only if one was given
+            image = m.get("image")
+            if m["spec"].startswith("sample:") or (image or "").startswith("mono cache "):
+                image = None
+            else:
+                sp = os.path.abspath(os.path.expanduser(m["spec"]))
+                cj = os.path.join(sp if os.path.isdir(sp) else os.path.dirname(sp), "crop.json")
+                try:
+                    if json.load(open(cj)).get("source") == image:
+                        image = None
+                except (OSError, ValueError):
+                    pass
+        run, note = m.get("run"), None
+        if run not in runs():
+            note, run = f"存檔的模型 {run} 已不存在，改用 {self.run}", None
+        strokes = {}
+        for f in sorted(os.listdir(od)):
+            mt = re.fullmatch(r"stroke(?:_yaw([+-]\d+))?\.png", f)
+            if mt is None:
+                continue
+            y = int(mt.group(1) or 0)
+            a = np.asarray(Image.open(os.path.join(od, f)).convert("L")) > 127
+            strokes[y] = a if y not in strokes else strokes[y] | a
+        if not any(a.any() for a in strokes.values()):
+            raise ValueError(f"存檔裡沒有筆畫：{od}")
+        r = self.api_load(dict(spec=m["spec"], image=image, run=run, wisps=p.get("wisps", 0),
+                               sel=p.get("sel"), parts=p.get("n_parts")))
+        rgba = lambda a: np.dstack([np.full(a.shape + (3,), 255, np.uint8), a.astype(np.uint8) * 255])
+        r["saved"] = dict(dir=od, spec=m["spec"], image=image, predict=p, missing=missing, note=note,
+                          color=m.get("color"), mode=m.get("mode"),
+                          strokes={str(y): b64img_rgba(rgba(a)) for y, a in strokes.items() if a.any()})
+        self.say(f"loaded save {od}" + (f" ({note})" if note else ""))
+        return r
 
     # ------------------------------------------------------------------ fusion page (/fusion)
     @staticmethod
@@ -389,7 +554,43 @@ class App:
         v = float(q.get("latent") or 0)
         if not 0 <= v <= 60:
             raise ValueError("latent: sigma 0 (off) .. 60 texels")
-        return v or None
+        # q.flowmix = the seam-smoothed flow's weighting (strokeapp.seamflow.MODES), "" = off; q.flow_band (cells),
+        # q.flow_guide (strokeapp.seamflow.GUIDES: poisson / laplace / direction / line), q.flow_gain (the mask's hair's weight factor, 1 = no mask), q.flow_beta / flow_k / flow_bv / flow_r (_flow_betas). On: dict(sigma, flow) (the Gaussian mask's weights multiplied when sigma > 0)
+        # q.space / q.detail = where strands are merged (strokeapp.strandspace: difflocks (default) / align_flow / align_mean / rotate / backbone / perm)
+        mode = q.get("flowmix") or ""
+        from strokeapp import strandspace
+        sp = strandspace.opts(q.get("space") or None, q.get("detail") or None)
+        if not mode and sp["space"] == "difflocks":
+            return v or None
+        if not mode and not v:
+            return None                                # nothing weights a blend
+        from strokeapp import seamflow
+        flow = None if not mode else seamflow.opts(dict(mode=mode, band=int(q.get("flow_band") or 0) or None,
+                                                        guide=q.get("flow_guide") or None,
+                                                        gain=float(q.get("flow_gain") or 0) or None, **_flow_betas(q)))
+        return dict(sigma=v or None, flow=flow, **sp)
+
+    @staticmethod
+    def _style(q):
+        """q.style: none (default) / smooth / a / b = the curl's transition at the seam (strokeapp.curlstyle), q.style_band cells;
+        None = off"""
+        from strokeapp import curlstyle
+        o = curlstyle.opts(dict(mode=q.get("style"), band=q.get("style_band")))
+        return None if q.get("preset") in fusion.BASES else o
+
+    @staticmethod
+    def _viewkeep(q):
+        """q.viewkeep: the marked region keeps its look in the views it was marked in (../view_keep); "" (default) = off;
+        "latent" / "latent_only": edited in Perm's strand latent space, the hair beside it turned to meet it or not;
+        "side" / "only": the same by bending the 3D strands directly"""
+        v = str(q.get("viewkeep") or "")
+        if v not in ("", "latent", "latent_only", "side", "only"):
+            raise ValueError("viewkeep: '', latent, latent_only, side or only")
+        return None if not v or q.get("preset") in fusion.BASES else dict(beside=v in ("latent", "side"), space="perm" if v.startswith("latent") else None)
+
+    @staticmethod
+    def _views(s, pred, strokes):
+        return s.strokes_in_view(strokes, (pred or {}).get("sel", "net"))
 
     # a result tab (q.tab): ~0.3 GB per 100 k strands, twice that with Perm -> the MAX_RESULTS last used ones per page
     def _result(self, page, q):
@@ -427,7 +628,34 @@ class App:
     def api_result_close(self, q):
         with self.vlock:
             self.results[q["page"]].pop(str(q.get("tab")), None)
+        with self.rlock:
+            if (q["page"], str(q.get("tab"))) not in self.active:
+                self.runs.pop((q["page"], str(q.get("tab"))), None)
         return {}
+
+    @contextlib.contextmanager
+    def _fusing(self, page, q, prog):
+        """run a fusion for the page's result tab q.tab: refused while that tab's previous one still runs; waits (prog
+        queued) while `parallel` other fusions run"""
+        key = (page, str(q.get("tab")))
+        with self.rlock:
+            if key in self.active:
+                raise RuntimeError("這個分頁的融合還在進行中（其他分頁可以同時融合）")
+            self.active.add(key)
+            self.runs[key] = self.fprog = prog
+        try:
+            if not self.fsem.acquire(blocking=False):
+                prog.wait()
+                self.say(f"{page} tab {key[1]}: waiting for a fusion slot")
+                self.fsem.acquire()
+                prog.start()
+            try:
+                yield
+            finally:
+                self.fsem.release()
+        finally:
+            with self.rlock:
+                self.active.discard(key)
 
     @staticmethod
     def _need(z):
@@ -633,6 +861,29 @@ class App:
     def api_drag_flow(self, q):
         return self._flow_out(q, self._result("drag", q), self._dpair(q))
 
+    def _seamfield_out(self, q, z):
+        """the seam-smoothed flow field of the result's latent blend (strokeapp.seamflow), before any strand is decoded:
+        the composed field F0 and the smoothed F -> dict(before, after, info) images, or dict(none=reason)"""
+        self._need(z)
+        fm = z.get("seamfield")
+        if fm is None:
+            return dict(none="這個結果沒有使用「髮流平滑」：在後處理選一種權重後重新融合")
+        from strokeapp import seamflow
+        names = z["slots"][-2:]                       # A (several drag regions: the last one, its field is kept), B
+        cols = [tuple(int(255 * v) for v in self._src_srgb(q, k)) for k in names]
+        before, after = seamflow.field_images(fm, cols)
+        F, side, band = fm["F"], fm["side"], fm["band"]
+        sa = [seamflow.seam_angle(fm["F0"], side), seamflow.seam_angle(F, side)]
+        return dict(before=b64img(before), after=b64img(after),
+                    info=dict(n=int(side.shape[0]), band_cells=int(band.sum()), seam_cells=int(seamflow.seam_cells(side).sum()),
+                              seam_angle=sa))
+
+    def api_fusion_seamfield(self, q):
+        return self._seamfield_out(q, self._result("fusion", q))
+
+    def api_drag_seamfield(self, q):
+        return self._seamfield_out(q, self._result("drag", q))
+
     def api_fusion_seam(self, q):
         return self._seam_out(q, self._result("fusion", q))
 
@@ -665,9 +916,25 @@ class App:
             tex[fusion.region_of(s.hair.root_uv)] = rgb
         return raster.shade_head(self._hview(float(q.get("yaw", 0)), float(q.get("pitch", 0)), self._win(q)), tex)
 
+    def _cut(self, q, slots):
+        """q.show = a / b with q.cut: (S,) bool, the strands of that hair to leave out: those selected on it; the drag page's
+        B (nothing is selected there): those the tab's fusion removed. None = not known (no strokes / no fusion yet)"""
+        if not q.get("cut") or q.get("show") not in ("a", "b"):
+            return None
+        slot = slots["ab".index(q["show"])]
+        if slot != "db":
+            r = self.fr.get(slot)
+            return r["lab"] if r is not None and r["lab"].any() else None
+        z = self._result("drag", q)
+        return z["used"][-1] if z is not None and z["hairs"][-1] is self.fs.get(slot) else None
+
+    def _cut_n(self, q, slots):
+        lab = self._cut(q, slots)
+        return None if lab is None else int(lab.sum())
+
     def _solo(self, q, slots):
         """q.show = a / b: that hairstyle alone as it was loaded (before any fusion), from the same camera as the fused
-        hair; q.colors as in _colors"""
+        hair; q.colors as in _colors; q.cut: without the selected strands (_cut)"""
         i = "ab".index(q["show"])
         s = self._fslot(slots[i])
         if q.get("colors") == "source":
@@ -675,10 +942,12 @@ class App:
         else:
             c = self.fs.get(q.get("uni")) if q.get("colors") == "uniform" else s
             rgb = (c or s).base_rgb                 # uniform, but that hair is not loaded yet: its own color
-        v = raster.zoom_view(s.pviews, s.hair.positions, float(q.get("yaw", 0)), float(q.get("pitch", 0)),
-                             self._win(q) or (0.5, 0.5, 1.0), raster.head_center(), keep=48,
+        lab = self._cut(q, slots)
+        P, jit = (s.hair.positions, s.jit) if lab is None else (s.hair.positions[~lab], s.jit[~lab])
+        v = raster.zoom_view(s.pviews, P, float(q.get("yaw", 0)), float(q.get("pitch", 0)),
+                             self._win(q) or (0.5, 0.5, 1.0), raster.head_center(), None if lab is None else hash(lab.tobytes()), keep=48,
                              head="perm" if q.get("head") == "perm" else None)
-        return raster.shade(v, (rgb[None] * s.jit[:, None]).astype(np.float32))
+        return raster.shade(v, (rgb[None] * jit[:, None]).astype(np.float32))
 
     def _on_perm_head(self, q, z, slots):
         """q.head = perm: the fused hair (q.show = pre: before Perm; a / b: that hair alone) on Perm's own head"""
@@ -694,13 +963,59 @@ class App:
     @staticmethod
     def _pre(z):
         """file name part of the hair before the post-steps"""
-        return "pre_post" if z["stats"].get("latent") or z["stats"].get("parting") else "pre_perm"
+        post = z["stats"].get("latent") or z["stats"].get("style") or (z["stats"].get("holefill") or {}).get("n")
+        return "pre_post" if post else "pre_perm"
+
+    def _holefill(self, q, z, ref):
+        """q.holefill (default on, "" / "0" = off): bare scalp the fusion left where the hair should be (ref) gets new
+        strands interpolated from the nearest ones (strokeapp.holefill), after every other step; not for the baselines"""
+        mode = str(q.get("holefill", "latent"))
+        if mode in ("", "0", "False", "false", "None") or q.get("preset") in fusion.BASES:
+            return
+        kw = HOLEFILL_MODES.get(mode, HOLEFILL_MODES["latent"])           # ("1": the old on = the default)
+        if not len(z["positions"]):
+            return
+        o = holefill.fill(z["positions"], z["source"], z["root_uv"], ref, pre=z.get("positions_pre"), mix=z.get("mix"),
+                          rescued=z.get("rescued"), log=self.say, **kw)
+        z["stats"]["holefill"] = o["info"]
+        if o["info"]["n"]:
+            for k in ("positions", "positions_pre", "source", "root_uv", "mix", "rescued"):
+                if k in z or o[k] is not None:
+                    z[k] = o[k]
+            z["stats"]["n"] = int(len(z["positions"]))
 
     def _save_perm_head(self, q, z, slots, od):
         if z["stats"].get("perm"):
             for y in (0, 45, -45, 180):
                 Image.fromarray(self._on_perm_head(dict(q, show="hair", yaw=y, pitch=0), z, slots)).save(
                     os.path.join(od, f"preview_perm_head_yaw{y}.png"))
+
+    def _flow_head(self, q, z):
+        """q.show = flow: the flow on the bald head (strokeapp.scalpflow), the scalp in the sources' colors. q.flowsrc: result
+        (default) / pre (before the post-steps) = root directions measured on that hair; target = the field the seam flow
+        aimed at (only with it; several regions: the last one's), before any strand is decoded"""
+        if z["root_uv"] is None:
+            raise ValueError("這個髮型沒有 root_uv：無法畫頭皮髮流")
+        src = q.get("flowsrc") or "result"
+        if src == "target":
+            fm = z.get("seamfield")
+            if fm is None:
+                raise ValueError("這個結果沒有使用「髮流平滑」，沒有平滑目標場")
+            F, n = fm["F"], (np.asarray(fm["side"]) >= 0).astype(np.int64)
+        else:
+            pre = src == "pre" and z.get("positions_pre") is not None
+            k = "sflow_pre" if pre else "sflow"
+            if k not in z:
+                z[k] = scalpflow.measured(z["positions_pre" if pre else "positions"], z["root_uv"])
+            F, n = z[k]
+        tex = scalpflow.source_texture(z["source"], z["root_uv"], [self._src_rgb(q, k) for k in z["slots"]])
+        return scalpflow.render(float(q.get("yaw", 0)), float(q.get("pitch", 0)), self._win(q), F, n, tex)
+
+    def _save_flow_head(self, q, z, od):
+        if z["root_uv"] is not None:
+            for y in (0, 90, 180, -90):
+                Image.fromarray(self._flow_head(dict(q, flowsrc="result", yaw=y, pitch=30), z)).save(
+                    os.path.join(od, f"scalp_flow_yaw{y}.png"))
 
     def _fpreview(self, q, z=None):
         """the fused hair, or (show = scalp) A's and B's bald heads with their scalp textures (q.scalp: mask / mask0 / prob);
@@ -713,6 +1028,8 @@ class App:
             ca = live.srgb_to_lin(np.float32(hex_rgb(q.get("col_a", "#3a6ee8"))))
             return raster.two_heads([self._root_head(q, "a", ca), self._root_head(q, "b", (0.3, 0.3, 0.3))])
         z = self._need(z or self._result("fusion", q))
+        if q.get("show") == "flow":
+            return self._flow_head(q, z)
         yaw, pitch = float(q.get("yaw", 0)), float(q.get("pitch", 0))
         if q.get("show") == "scalp":
             cols = [live.srgb_to_lin(np.float32(hex_rgb(q.get(k, d)))) for k, d in (("col_a", "#3a6ee8"),
@@ -730,31 +1047,45 @@ class App:
             self._fslot(k)
             if k not in self.fr and not (k == "b" and combine == "a"):   # combine a: B's strokes are optional
                 raise ValueError(f"draw on hair {k.upper()} first")
-        if not self.flock.acquire(blocking=False):
-            raise RuntimeError("a fusion is already running")
         preset = q.get("preset", "none")
-        prog = self.fprog = fusion.Progress("none" if combine == "strands" else preset, perm=self._perm_opts(q), latent=self._latent_sigma(q))
+        inputs = self._inputs(("a", "b"))          # taken now: the page may change strokes while this one waits / runs
+        prog = fusion.Progress("none" if combine == "strands" else preset, perm=self._perm_opts(q), latent=self._latent_sigma(q), style=self._style(q))
+        with self._fusing("fusion", q, prog):
+            try:
+                z = self._fusion_run(q, combine, prog, inputs)
+            except Exception as e:
+                prog.finish(error=f"{type(e).__name__}: {e}")
+                raise
         try:
-            return self._fusion_run(q, combine, prog)
+            return self._fusion_out(q, z, prog, inputs)
         except Exception as e:
             prog.finish(error=f"{type(e).__name__}: {e}")
             raise
 
-    def _fusion_run(self, q, combine, prog):
-        try:
-            sa, sb = self.fs["a"], self.fs["b"]
-            inputs = self._inputs(("a", "b"))
-            thr = float(q.get("threshold", 0.5))
-            # merged masks: the one region is taken of the merged mask, not per hair (two single regions may hardly overlap)
-            pk = "prob_all" if combine in ("weighted", "mean") else "prob"
-            pb = self.fr["b"][pk] if "b" in self.fr else np.zeros(len(sb.hair.positions), np.float32)
-            z = fusion.run(sa.hair, self.fr["a"][pk], sb.hair, pb, combine, q.get("preset", "none"), thr,
-                           int(q.get("max_strands") or 0) or None, log=self.say, prog=prog, perm=self._perm_opts(q), latent=self._latent_sigma(q),
-                           one_region=self.fr["a"]["one_region"])
-            self._add_result("fusion", q, z, inputs, combine=combine, preset=q.get("preset", "none"), threshold=thr,
-                             max_strands=q.get("max_strands"), perm=self._perm_opts(q), latent=self._latent_sigma(q))
-        finally:
-            self.flock.release()
+    def _fusion_run(self, q, combine, prog, inputs):
+        sa, sb = inputs["hairs"]
+        pa, pb = inputs["pred"]
+        thr = float(q.get("threshold", 0.5))
+        # merged masks: the one region is taken of the merged mask, not per hair (two single regions may hardly overlap)
+        pk = "prob_all" if combine in ("weighted", "mean") else "prob"
+        pb = pb[pk] if pb is not None else np.zeros(len(sb.hair.positions), np.float32)
+        vk = self._viewkeep(q)
+        if vk is not None:
+            vk.update({f"views_{k}": self._views(s, p, st) for k, s, p, st in zip("ab", (sa, sb), inputs["pred"], inputs["strokes"])})
+        z = fusion.run(sa.hair, pa[pk], sb.hair, pb, combine, q.get("preset", "none"), thr,
+                       int(q.get("max_strands") or 0) or None, log=self.say, prog=prog, perm=self._perm_opts(q), latent=self._latent_sigma(q), style=self._style(q),
+                       one_region=pa["one_region"], viewkeep=vk)
+        if z.get("mask") is not None:                   # the fused hair has A's hair in the mask, B's outside
+            ref = (holefill.ref_of(sa.hair.root_uv) & z["mask"]) | (holefill.ref_of(sb.hair.root_uv) & ~z["mask"])
+        else:
+            ref = holefill.ref_of(sa.hair.root_uv, sb.hair.root_uv)
+        self._holefill(q, z, ref)
+        self._add_result("fusion", q, z, inputs, combine=combine, preset=q.get("preset", "none"), threshold=thr,
+                         max_strands=q.get("max_strands"), perm=self._perm_opts(q), latent=self._latent_sigma(q), style=self._style(q), viewkeep=q.get("viewkeep") or None)
+        return z
+
+    def _fusion_out(self, q, z, prog, inputs):
+        sa, sb = inputs["hairs"]
         # on each slot's drawing view: A's strands that are replaced / B's strands that are taken
         dy = q.get("draw_yaws") or {}
         used_a = self._overlay(sa, z["used"][0], dy.get("a", 0), self._sel(q))
@@ -764,20 +1095,23 @@ class App:
         prog.finish()
         return out
 
-    def api_fusion_progress(self, _):
-        return dict(running=False) if self.fprog is None else self.fprog.snapshot()
+    def api_fusion_progress(self, q):
+        """q.page / q.tab: that result tab's fusion (both pages poll here); no tab: the last one started"""
+        if q and q.get("tab") is not None:
+            with self.rlock:
+                p = self.runs.get((q.get("page", "fusion"), str(q["tab"])))
+        else:
+            p = self.fprog
+        return dict(running=False) if p is None else p.snapshot()
 
     def api_fusion_view(self, q):
-        return dict(preview=b64img(self._fpreview(q)))
+        return dict(preview=b64img(self._fpreview(q)), cut=self._cut_n(q, ("a", "b")))
 
     def api_fusion_save(self, q):
-        z = self._result("fusion", q)
-        self._need(z)
+        z = self._need(self._result("fusion", q))
+        od = self._save_dir("fusion", q)
         q = dict(q, win=None)                       # saved previews: never zoomed
         sa, sb = z["hairs"]
-        name = "__".join(x.hair.name.replace("/", "_").replace(" ", "_") for x in (sa, sb))[:120]
-        od = os.path.join(OUT, "fusion", time.strftime("%Y%m%d_%H%M%S") + "__" + name)
-        os.makedirs(od, exist_ok=True)
         out = dict(positions=z["positions"], source=z["source"])
         if z["root_uv"] is not None:
             out["root_uv"] = z["root_uv"]
@@ -815,6 +1149,7 @@ class App:
         self._save_seam(q, z, od)
         self._save_perm_head(q, z, ("a", "b"), od)
         self._save_flow(q, z, od)
+        self._save_flow_head(q, z, od)
         json.dump(dict(a=dict(spec=sa.hair.spec, image=sa.hair.info.get("image"), stroke_yaws=sorted(z["strokes"][0])),
                        b=dict(spec=sb.hair.spec, image=sb.hair.info.get("image"), stroke_yaws=sorted(z["strokes"][1])),
                        run=z["run"], **z["args"],
@@ -885,6 +1220,8 @@ class App:
         if q.get("fused") is False:
             return self._root_head(q, "db", self._src_rgb(q, "db"))
         z = self._need(z or self._result("drag", q))
+        if q.get("show") == "flow":
+            return self._flow_head(q, z)
         yaw, pitch = float(q.get("yaw", 0)), float(q.get("pitch", 0))
         if q.get("show") == "scalp":
             tex = np.full((256, 256, 3), np.nan)
@@ -912,26 +1249,26 @@ class App:
         preset = q.get("preset", "none")
         max_strands = int(q.get("max_strands") or 0) or None
         rescue = None if preset in fusion.BASES else q.get("rescue") or None          # strokeapp.rescue.MODES
-        part = {} if q.get("parting") and preset not in fusion.BASES else None        # strokeapp.parting, its defaults
-        # one fusion at a time (shared with /fusion: the refine hooks report to one Progress, polled at fusion_progress)
-        if not self.flock.acquire(blocking=False):
-            raise RuntimeError("a fusion is already running")
+        # one fusion per result tab at a time; other tabs (also /fusion's) run alongside (self._fusing; each has its
+        # own Progress, polled at fusion_progress with page / tab)
         inputs = self._inputs([*slots, "db"])
-        prog = self.fprog = fusion.Progress(preset, perm=self._perm_opts(q), latent=self._latent_sigma(q), repeat=len(regs), parting=part is not None)
+        prog = fusion.Progress(preset, perm=self._perm_opts(q), latent=self._latent_sigma(q), style=self._style(q), repeat=len(regs))
         prog.names.update(memb_a="B 髮絲→格點", memb_b="A（移過來）髮絲→格點")
-        try:
-            *sas, sb = inputs["hairs"]
-            z = chain.run([dict(x, hair=s.hair, prob=p["prob"]) for x, s, p in zip(regs, sas, inputs["pred"])], sb.hair, preset,
-                          max_strands, log=self.say, prog=prog, perm=self._perm_opts(q), latent=self._latent_sigma(q), rescue=rescue,
-                          parting=part)
-        except Exception as e:
-            prog.finish(error=f"{type(e).__name__}: {e}")
-            raise
-        finally:
-            self.flock.release()
+        with self._fusing("drag", q, prog):
+            try:
+                *sas, sb = inputs["hairs"]
+                vk = self._viewkeep(q)
+                z = chain.run([dict(x, hair=s.hair, prob=p["prob"], views=None if vk is None else self._views(s, p, st))
+                               for x, s, p, st in zip(regs, sas, inputs["pred"], inputs["strokes"])], sb.hair, preset,
+                              max_strands, log=self.say, prog=prog, perm=self._perm_opts(q), latent=self._latent_sigma(q), style=self._style(q), rescue=rescue,
+                              viewkeep=vk)
+                self._holefill(q, z, holefill.ref_drag(sb.hair.root_uv, z["mask0"]))
+            except Exception as e:
+                prog.finish(error=f"{type(e).__name__}: {e}")
+                raise
         self._add_result("drag", q, z, inputs, regions=regs, preset=preset,
-                         max_strands=max_strands, perm=self._perm_opts(q), latent=self._latent_sigma(q), rescue=rescue,
-                         parting=part is not None)
+                         max_strands=max_strands, perm=self._perm_opts(q), latent=self._latent_sigma(q), style=self._style(q), rescue=rescue,
+                         viewkeep=q.get("viewkeep") or None)
         dy = q.get("draw_yaws") or {}
         out = dict(preview=b64img(self._dpreview(q, z)), stats=z["stats"],           # used: on each slot's drawing view
                    used={k: b64img(self._overlay(s, u, dy.get(k, 0), "net" if k == "db" else self._sel(q)))      # B: its photo
@@ -940,17 +1277,14 @@ class App:
         return out
 
     def api_drag_view(self, q):
-        return dict(preview=b64img(self._dpreview(q)))
+        return dict(preview=b64img(self._dpreview(q)), cut=self._cut_n(q, self._dpair(q)))
 
     def api_drag_save(self, q):
-        z = self._result("drag", q)
-        self._need(z)
+        z = self._need(self._result("drag", q))
+        od = self._save_dir("drag", q)
         q = dict(q, win=None)                       # saved previews: never zoomed
         *sas, sb = z["hairs"]
         keys = ["a"] + [f"a{k}" for k in range(2, len(sas) + 1)]           # files of the regions, in fusion order: a, a2, ..
-        name = "__".join(x.hair.name.replace("/", "_").replace(" ", "_") for x in (*sas, sb))[:120]
-        od = os.path.join(OUT, "drag", time.strftime("%Y%m%d_%H%M%S") + "__" + name)
-        os.makedirs(od, exist_ok=True)
         extra = {} if z.get("rescued") is None else dict(rescued=z["rescued"])          # B's cut strands that were kept
         np.savez(os.path.join(od, "fused_strands.npz"), positions=z["positions"], source=z["source"], root_uv=z["root_uv"], **extra)
         if z.get("positions_pre") is not None:
@@ -985,6 +1319,7 @@ class App:
         self._save_seam(q, z, od)
         self._save_perm_head(q, z, self._dpair(q), od)
         self._save_flow(q, z, od)
+        self._save_flow_head(q, z, od)
         regions = [dict(x, file=key, label=self._slot_name(x["slot"]), spec=sa.hair.spec, image=sa.hair.info.get("image"),
                         stroke_yaws=sorted(strokes), cen=[float(c) for c in st["cen"]])
                    for x, key, sa, strokes, st in zip(z["args"]["regions"], keys, sas, z["strokes"], z["steps"])]
@@ -993,6 +1328,54 @@ class App:
                   open(os.path.join(od, "meta.json"), "w"), indent=1, default=str)
         self.say(f"saved {od}")
         return dict(dir=od)
+
+    def api_gpt_export(self, q):
+        """the page's current inputs (q.page: fusion / drag, q.regions as in api_drag_run) as files + a prompt for another agent
+        to do the fusion itself (strokeapp.gptexport); needs no fusion result"""
+        page, regs = q["page"], q.get("regions") or []
+        slots = ["a", "b"] if page == "fusion" else [x["slot"] for x in regs] + ["db"]
+        if page == "drag" and not regs:
+            raise ValueError("先在至少一個（勾選的）提供區域上圈選")
+        for k in slots:
+            self._fslot(k)
+        inp, hairs, names = self._inputs(slots), [], [self._slot_name(k) for k in slots]
+        if page == "drag" and len(regs) == 1:
+            names[0] = "A"
+        for i, (slot, s, r, sts, rgb) in enumerate(zip(slots, inp["hairs"], inp["pred"], inp["strokes"], inp["base"])):
+            S = len(s.hair.positions)
+            lab = np.zeros(S, bool) if r is None or slot == "db" else np.asarray(r["lab"], bool)
+            if not lab.any() and slot not in ("b", "db"):
+                raise ValueError(f"先在髮型 {names[i]} 上圈選")
+            h = dict(name=names[i], hair=s.hair, selected=lab, rgb=np.float32(rgb), marked=[])
+            if lab.any():
+                sel = r.get("sel", "net")
+                h["marked"] = [("front" if y == 0 else f"yaw {y}", self._overlay(s, lab, y, sel)) for y in sorted({0, *sts}, key=abs)]
+            hairs.append(h)
+        if page == "drag":
+            base, on = hairs[-1], np.zeros((256, 256), bool)
+            for h, r, x in zip(hairs, inp["pred"], regs):
+                d, deg = [float(v) for v in x.get("d") or (0, 0)], float(x.get("deg") or 0)
+                src, cen = fusion.drag_source(h["hair"], r["prob"])
+                on |= fusion.place(src, cen, d, deg) & fusion.scalp_maps()["valid"]
+                uv, ok = fusion.moved_uv(h["hair"].root_uv, cen, d, deg)
+                rc = np.clip(np.floor(uv * 256).astype(np.int64), 0, 255)
+                t = fusion.scalp_maps()["pos"][rc[:, 0], rc[:, 1]].copy()
+                if not np.any(d) and not deg:
+                    t, ok = h["hair"].positions[:, 0].copy(), np.ones(len(t), bool)
+                t[~(ok & h["selected"])] = np.nan
+                h.update(target_root=t, orient=x.get("orient", "keep"))
+            if base["hair"].root_uv is None:
+                raise ValueError("髮型 B 沒有 root_uv：無法決定放置位置")
+            rc = np.clip(np.floor(base["hair"].root_uv * 256).astype(np.int64), 0, 255)
+            base["selected"] = on[rc[:, 0], rc[:, 1]]
+        t = os.path.join(OUT, "gpt", time.strftime("%Y%m%d_%H%M%S"))                    # (short: the prompt repeats it)
+        od = next(x for x in (t, *(f"{t}_{k}" for k in range(2, 100))) if not os.path.exists(x))
+        md = gptexport.export(od, hairs, page, dict(regions=regs, run=self.run, hairs=[
+            dict(name=h["name"], spec=h["hair"].spec, image=h["hair"].info.get("image"), selected=int(h["selected"].sum())) for h in hairs]))
+        self.say(f"gpt export {od}")
+        return dict(dir=od, prompt=md, result=os.path.join(od, "output", gptexport.OUT_NAME), photo=os.path.join(od, f"photo_{names[0 if page == 'fusion' else -1]}.png"),
+                    has_crop=os.path.isfile(os.path.join(od, "output", "crop.json")),
+                    mb=round(sum(e.stat().st_size for e in os.scandir(od) if e.is_file()) / 1e6))
 
     def api_log(self, _):
         return dict(log=self.log)
@@ -1018,12 +1401,12 @@ def handler(app):
             self.wfile.write(b)
 
         def do_GET(self):
-            if self.path in ("/", "/index.html"):
+            if self.path.split("?")[0] in ("/live", "/live.html"):        # single hair (was the start page)
                 return self._send(200, open(HTML, "rb").read(), "text/html; charset=utf-8")
             if self.path.split("?")[0] in ("/picker.js", "/slot.js", "/preview.js"):
                 return self._send(200, open(os.path.join(HERE, self.path.split("?")[0][1:]), "rb").read(),
                                   "text/javascript; charset=utf-8")
-            if self.path.split("?")[0] in ("/drag", "/drag.html"):
+            if self.path.split("?")[0] in ("/", "/index.html", "/drag", "/drag.html"):       # start page = drag fusion
                 return self._send(200, open(DRAG_HTML, "rb").read(), "text/html; charset=utf-8")
             if self.path.split("?")[0] in ("/fusion", "/fusion.html"):
                 return self._send(200, open(FUSION_HTML, "rb").read(), "text/html; charset=utf-8")
@@ -1073,9 +1456,11 @@ def main():
     ap.add_argument("--open", action="store_true", help="open the page in the default browser")
     ap.add_argument("--no-thumbs", action="store_true", help="do not pre-render the picker's hair previews at start "
                     "(they are still rendered on demand)")
+    ap.add_argument("--parallel", type=int, default=4, help="fusions (result tabs) run at the same time; more wait in line "
+                    "(refines run one at a time regardless). Perm projections: STROKEAPP_PERM_WORKERS processes (default 1)")
     a = ap.parse_args()
     a.run = a.run or next(r for r in DEFAULT_RUNS if os.path.exists(os.path.join(C.RUNS, r, "ckpt.pt")))
-    app = App(a.run)
+    app = App(a.run, parallel=a.parallel)
     app.model(a.run)
     if a.hair:
         app.api_load(dict(spec=a.hair, image=a.image, run=a.run))

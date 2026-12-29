@@ -230,6 +230,22 @@ class Session:
                 self.gviews[yaw] = v
         return v
 
+    def strokes_in_view(self, strokes, sel="net"):
+        """{yaw: stroke} as drawn -> on the drawing camera's raster of the 3D hair (stroke.views.camera): only a stroke on a real photo
+        (yaw 0, not sel = geo) differs, by the photo's alignment (the inverse of _front_ids)"""
+        out = {}
+        for y, st in (strokes or {}).items():
+            st = np.asarray(st).astype(np.uint8)
+            if st.shape != (512, 512):
+                st = cv2.resize(st, (512, 512), interpolation=cv2.INTER_NEAREST)
+            if int(y) == 0 and sel != "geo" and self.hair.align is not None:
+                M, n = self.hair.align.copy(), 512
+                M[:, 2] = M[:, 2] * n + 0.5 * (M[:, 0] + M[:, 1]) - 0.5
+                st = cv2.warpAffine(st, M, (n, n), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+            if st.any():
+                out[int(y)] = st > 0
+        return out
+
     def stroke_view(self, yaw, sel="net"):
         """the image the strokes of yaw are drawn on in this selection mode"""
         return self.geo_view(yaw) if sel == "geo" else self.draw_view(yaw)

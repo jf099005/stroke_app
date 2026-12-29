@@ -190,7 +190,7 @@ def view(positions, yaw=0.0, pitch=0.0, out=512, n_points=64, body=True, center=
         bshade = np.clip(n @ Ld, 0, 1).astype(np.float32)
     v = dict(ids=I, diff=diff, spec=spec, body=bshade, yaw=yaw, pitch=pitch)
     if keep_z:
-        v["Z"], v["box"] = Z, box
+        v["Z"], v["box"], v["T"] = Z, box, T                    # T: the strand's unit tangent per pixel (camera coordinates)
     return v
 
 
@@ -365,6 +365,17 @@ def head_view(yaw=0.0, pitch=0.0, out=512, bias=0.3, win=None):
     _NB_UV(v.pop("Z"), T, np.ascontiguousarray(uvd, np.float64), m["faces"], m["tex"], float(bias))
     v["tex"] = T
     return v
+
+
+def project(points, yaw, pitch, out=512, win=None):
+    """points (..., 3) in strand coordinates -> (..., 2) pixels (x, y) of head_view(yaw, pitch, out, win=win)"""
+    from highlighting.generate_from_3D_models.initial_masks_generation import money_piece_filter as mpf
+    sc, box, c0 = geo.scene(), crop.synth_box(), head_center()
+    if win is not None:                                             # as view()
+        x, y, zoom = win
+        box = (box[0] + (x - 0.5 / zoom) * box[2], box[1] + (y - 0.5 / zoom) * box[2], box[2] / zoom)
+    X = (mpf.hair_world(np.asarray(points, np.float64).reshape(1, -1, 3), sc)[0] - c0) @ _rot(yaw, pitch).T + c0
+    return crop.to_crop(mpf.project(X, sc["front"], geo.RES)[..., :2], box, out).reshape(points.shape[:-1] + (2,))
 
 
 def shade_head(v, tex_rgb, alpha=0.85, bg=BG, body_rgb=(0.55, 0.45, 0.38), gamma=2.2):

@@ -6,18 +6,23 @@
 
 ## Promising
 
-### `parting`：生長線接續 + 接縫髮流（2026-12-15）
-- `fusion.drag_run(parting={})`，頁面選項「接續生長線與髮流」；比較 `python -m strokeapp.parting_eval <存檔資料夾 | crown_short …>`。可與精修、Gaussian mask、tuck / under 併用。
-- 4 個案例：非辮子 3 例跨接縫夾角 30–68° → 3–5°、假生長線 → 0、正面改變 5–15 %（Gaussian mask 15–40 %）；約 2–3 s。
-- 優點：分線連續、A 完全不動、B 細節保留。缺點：辮子 / 包頭變差、接縫髮絲轉折略大（p95 28 → 41°）。
-- 參數 `cap=90, back=0.08`（評估名 `r1`）更貼合 A 的走向但彎得較急。
-
 ### `tuck`：髮根不動，重疊段貼頭皮壓低，自由段原樣（2026-12-14）
 - 補回 0.81–0.99、cover 0.03–0.26、轉折 27–33°、保留 96–100 %；真實筆畫案例 0.91 / 0.17 / 34° / 88 %。
 - 優點：最完整、最平順，髮根都在頭皮上且不擁擠，順便修掉穿頭。缺點：B 會從 A 的上方垂過，蓋住 A 區域下緣。
 - 頁面選項「沒碰到 A 的部分全保留」。
 
+### `viewkeep`：保留圈選視角造型（2026-12-27）
+- `fusion.drag_run(viewkeep=dict(views=, beside=True))`；版本、數字與比較在 `../view_keep/checkpoints.md`。圈選造型幾乎完整保留，接縫比純平滑明顯。
+
+### `curlstyle`：捲度過渡（2026-12-28）
+- `fusion.run / drag_run(style=dict(mode="smooth" | "a" | "b"))`；比較 `bash data/curlstyle/run.sh <輸出資料夾>`（LOG [23]）。
+- 優點：捲度連續、髮型輪廓不變、捲不會被平均掉。缺點：比一個波長短的髮絲捲不起來；辮子的編織起伏會被當成捲度。
+
 ## Experimental
+
+### `align_flow`：先轉到髮流方向再平均 latent（2026-12-29）
+- `latent=dict(sigma=None, flow={}, space="align_flow")`；比較 `. data/seamflow/r6/env.sh; $PY data/seamflow/r6/test.py <case>`（LOG [33]）。
+- 優點：保住 mask（×10）時接縫夾角 6–21° → 5–9°。缺點：兩邊走向差很多的長髮（辮子）根部會成結；多約 5 s。
 
 ### `under`：tuck + A 正上方也算 A，離開 A 之後才抬起（2026-12-14）
 - 補回 0.49–0.87、cover 0–0.08、轉折 28–41°、保留 96–100 %；真實筆畫案例 0.66 / 0.04 / 71° / 67 %。
